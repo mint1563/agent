@@ -1,0 +1,19 @@
+[ollama]
+base_url = "http://127.0.0.1:11434"
+model = "llama3.2:latest"
+timeout_secs = 604800
+temperature = 0.2
+
+[agent]
+max_steps = 12
+workspace_dir = "."
+require_shell_approval = true
+max_context_messages = 32
+
+[guardrails]
+denied_commands = ["rm -rf /", "mkfs", "dd ", "shutdown", "reboot"]
+mask_env_patterns = ["API_KEY", "SECRET", "TOKEN", "PASSWORD"]
+
+[storage]
+db_path = "./data/agent.sqlite"
+audit_log_path = "./data/audit.jsonl"
