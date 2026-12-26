@@ -92,4 +92,8 @@ impl PolicyEngine {
         }
         out
     }
+
+    pub fn workspace_root(&self) -> &std::path::Path {
+        &self.workspace_root
+    }
 }

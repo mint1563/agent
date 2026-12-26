@@ -1,4 +1,5 @@
 use super::fs_tool;
+use crate::guardrails::approval::ApprovalMode;
 use crate::guardrails::policy::PolicyEngine;
 use crate::ollama::types::{FunctionSchema, ToolDefinition};
 use anyhow::{bail, Result};
@@ -6,11 +7,15 @@ use serde_json::Value;
 
 pub struct ToolRegistry {
     policy: PolicyEngine,
+    approval_mode: ApprovalMode,
 }
 
 impl ToolRegistry {
-    pub fn new(policy: PolicyEngine) -> Self {
-        Self { policy }
+    pub fn new(policy: PolicyEngine, approval_mode: ApprovalMode) -> Self {
+        Self {
+            policy,
+            approval_mode,
+        }
     }
 
     pub fn definitions(&self) -> Vec<ToolDefinition> {

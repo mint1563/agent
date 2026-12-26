@@ -9,6 +9,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub guardrails: GuardrailsConfig,
     pub storage: StorageConfig,
+    #[serde(default)]
+    pub council: CouncilFileConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -42,6 +44,38 @@ pub struct StorageConfig {
     pub audit_log_path: PathBuf,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct CouncilFileConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_council_rounds")]
+    pub rounds: usize,
+    #[serde(default)]
+    pub planner_model: Option<String>,
+    #[serde(default)]
+    pub reviewer_model: Option<String>,
+    #[serde(default)]
+    pub executor_model: Option<String>,
+    #[serde(default = "default_planner_prompt_path")]
+    pub planner_prompt_path: PathBuf,
+    #[serde(default = "default_reviewer_prompt_path")]
+    pub reviewer_prompt_path: PathBuf,
+    #[serde(default = "default_executor_prompt_path")]
+    pub executor_prompt_path: PathBuf,
+}
+
+fn default_council_rounds() -> usize {
+    1
+}
+fn default_planner_prompt_path() -> PathBuf {
+    PathBuf::from("./prompts/planner.md")
+}
+fn default_reviewer_prompt_path() -> PathBuf {
+    PathBuf::from("./prompts/reviewer.md")
+}
+fn default_executor_prompt_path() -> PathBuf {
+    PathBuf::from("./prompts/executor.md")
+}
 fn default_max_context_messages() -> usize {
     32
 }

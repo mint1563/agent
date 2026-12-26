@@ -17,3 +17,13 @@ mask_env_patterns = ["API_KEY", "SECRET", "TOKEN", "PASSWORD"]
 [storage]
 db_path = "./data/agent.sqlite"
 audit_log_path = "./data/audit.jsonl"
+
+[council]
+enabled = true
+rounds = 2
+planner_model = "llama3.2:latest"
+reviewer_model = "llama3.2:latest"
+executor_model = "llama3.2:latest"
+planner_prompt_path = "./prompts/planner.md"
+reviewer_prompt_path = "./prompts/reviewer.md"
+executor_prompt_path = "./prompts/executor.md"
