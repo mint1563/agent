@@ -1,5 +1,6 @@
 use crate::ollama::client::OllamaClient;
 use crate::ollama::types::{ChatRequest, Message, ModelOptions};
+use crate::storage::audit::AuditLogger;
 use crate::storage::council_log::{ActionProposal, CouncilTurn, MeetingLog};
 use crate::tools::registry::ToolRegistry;
 use anyhow::{Context, Result};
@@ -33,8 +34,10 @@ pub async fn run_council_with_log(
     let mut plan = String::new();
     let mut feedback = String::new();
     let mut turns = Vec::new();
+    let mut last_round = 1;
 
     for round in 1..=cfg.rounds.max(1) {
+        last_round = round;
         info!(round, model = %cfg.planner_model, "council planner turn");
         let planner_user = if feedback.is_empty() {
             format!("Workspace:\n{workspace_context}\n\nTask:\n{task}")
@@ -141,7 +144,7 @@ pub async fn run_council_with_log(
 
     let final_summary = exec_resp.message.content;
     turns.push(CouncilTurn {
-        round: cfg.rounds.max(1),
+        round: last_round,
         role: "executor".to_string(),
         model: cfg.executor_model.clone(),
         content: final_summary.clone(),
@@ -157,20 +160,24 @@ pub async fn run_council_with_log(
     })
 }
 
-pub fn apply_proposals_from_text(
+pub async fn apply_proposals_from_text(
     registry: &ToolRegistry,
+    audit: Option<&AuditLogger>,
     apply: bool,
     text: &str,
 ) -> Vec<ActionProposal> {
     let mut proposals = Vec::new();
     let mut lines = text.lines().peekable();
+    let mut step_idx = 0usize;
 
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
-        if let Some(path) = trimmed
-            .strip_prefix("```file:")
-            .map(|s| s.trim_end_matches('`').trim())
-        {
+        if let Some(raw_path) = trimmed.strip_prefix("```file:") {
+            let path = raw_path
+                .trim_end_matches('`')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
             let mut body = String::new();
             for l in lines.by_ref() {
                 if l.trim() == "```" {
@@ -179,6 +186,9 @@ pub fn apply_proposals_from_text(
                 body.push_str(l);
                 body.push('\n');
             }
+            if path.is_empty() {
+                continue;
+            }
 
             if !apply {
                 proposals.push(ActionProposal {
@@ -186,31 +196,45 @@ pub fn apply_proposals_from_text(
                     target: path.to_string(),
                     payload: format!("{} bytes", body.len()),
                     applied: false,
-                    result: "skipped (--apply not set)".to_string(),
+                    result: "pending (check with `logs show` and run `logs apply`)".to_string(),
                 });
                 continue;
             }
 
-            let res = registry.dispatch(
-                "write_file",
-                serde_json::json!({ "path": path, "content": body }),
-            );
-            proposals.push(match res {
-                Ok(out) => ActionProposal {
-                    kind: "write_file".to_string(),
-                    target: path.to_string(),
-                    payload: format!("{} bytes", body.len()),
-                    applied: true,
-                    result: out,
-                },
-                Err(e) => ActionProposal {
-                    kind: "write_file".to_string(),
-                    target: path.to_string(),
-                    payload: format!("{} bytes", body.len()),
-                    applied: false,
-                    result: format!("ERROR: {e}"),
-                },
-            });
+            step_idx += 1;
+            let res = registry
+                .dispatch(
+                    "write_file",
+                    serde_json::json!({ "path": path, "content": body }),
+                )
+                .await;
+            match res {
+                Ok(out) => {
+                    if let Some(logger) = audit {
+                        let _ = logger.record(step_idx, "write_file", true, &out);
+                    }
+                    proposals.push(ActionProposal {
+                        kind: "write_file".to_string(),
+                        target: path.to_string(),
+                        payload: format!("{} bytes", body.len()),
+                        applied: true,
+                        result: out,
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("ERROR: {e}");
+                    if let Some(logger) = audit {
+                        let _ = logger.record(step_idx, "write_file", false, &msg);
+                    }
+                    proposals.push(ActionProposal {
+                        kind: "write_file".to_string(),
+                        target: path.to_string(),
+                        payload: format!("{} bytes", body.len()),
+                        applied: false,
+                        result: msg,
+                    });
+                }
+            }
         } else if trimmed == "```cmd" {
             let mut cmd = String::new();
             for l in lines.by_ref() {
@@ -231,28 +255,43 @@ pub fn apply_proposals_from_text(
                     target: cmd.clone(),
                     payload: cmd,
                     applied: false,
-                    result: "skipped (--apply not set)".to_string(),
+                    result: "pending (check with `logs show` and run `logs apply --allow-shell`)"
+                        .to_string(),
                 });
                 continue;
             }
 
-            let res = registry.dispatch("run_shell", serde_json::json!({ "command": cmd }));
-            proposals.push(match res {
-                Ok(out) => ActionProposal {
-                    kind: "run_shell".to_string(),
-                    target: "shell".to_string(),
-                    payload: out.lines().next().unwrap_or("").to_string(),
-                    applied: true,
-                    result: out,
-                },
-                Err(e) => ActionProposal {
-                    kind: "run_shell".to_string(),
-                    target: "shell".to_string(),
-                    payload: String::new(),
-                    applied: false,
-                    result: format!("ERROR: {e}"),
-                },
-            });
+            step_idx += 1;
+            let res = registry
+                .dispatch("run_shell", serde_json::json!({ "command": cmd }))
+                .await;
+            match res {
+                Ok(out) => {
+                    if let Some(logger) = audit {
+                        let _ = logger.record(step_idx, "run_shell", true, &out);
+                    }
+                    proposals.push(ActionProposal {
+                        kind: "run_shell".to_string(),
+                        target: cmd,
+                        payload: out.lines().next().unwrap_or("").to_string(),
+                        applied: true,
+                        result: out,
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("ERROR: {e}");
+                    if let Some(logger) = audit {
+                        let _ = logger.record(step_idx, "run_shell", false, &msg);
+                    }
+                    proposals.push(ActionProposal {
+                        kind: "run_shell".to_string(),
+                        target: cmd,
+                        payload: String::new(),
+                        applied: false,
+                        result: msg,
+                    });
+                }
+            }
         }
     }
 

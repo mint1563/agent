@@ -27,6 +27,7 @@ pub struct MeetingLog {
     pub created_at_unix_secs: u64,
     pub task: String,
     pub turns: Vec<CouncilTurn>,
+    #[serde(default)]
     pub proposals: Vec<ActionProposal>,
     pub final_summary: String,
 }
@@ -81,7 +82,27 @@ impl CouncilLogStore {
         Ok(ids)
     }
 
-    pub fn load_markdown(&self, id: &str) -> Result<String> {
+    pub fn resolve_id(&self, id_or_latest: &str) -> Result<String> {
+        if id_or_latest == "latest" {
+            self.list_ids()?
+                .into_iter()
+                .next()
+                .context("no meeting logs found yet")
+        } else {
+            Ok(id_or_latest.to_string())
+        }
+    }
+
+    pub fn load(&self, id_or_latest: &str) -> Result<MeetingLog> {
+        let id = self.resolve_id(id_or_latest)?;
+        let json_path = self.root_dir.join(&id).join("log.json");
+        let raw = fs::read_to_string(&json_path)
+            .with_context(|| format!("meeting log json not found: {}", json_path.display()))?;
+        serde_json::from_str(&raw).context("failed to parse meeting log.json")
+    }
+
+    pub fn load_markdown(&self, id_or_latest: &str) -> Result<String> {
+        let id = self.resolve_id(id_or_latest)?;
         let md_path = self.root_dir.join(id).join("meeting.md");
         fs::read_to_string(&md_path)
             .with_context(|| format!("meeting log not found: {}", md_path.display()))
@@ -104,11 +125,15 @@ impl CouncilLogStore {
         }
 
         if !log.proposals.is_empty() {
-            out.push_str("## 編集・コマンド実行記録\n\n");
+            out.push_str("## 編集・コマンド提案と実行記録\n\n");
             for p in &log.proposals {
                 out.push_str(&format!(
-                    "- **{}** `{}` (applied={}): {}\n",
-                    p.kind, p.target, p.applied, p.result
+                    "- **{}** `{}` [{}] (`applied={}`)\n  - result: `{}`\n",
+                    p.kind,
+                    p.target,
+                    p.payload,
+                    p.applied,
+                    p.result.replace('\n', " / ")
                 ));
             }
             out.push('\n');

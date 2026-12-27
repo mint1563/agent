@@ -66,6 +66,7 @@ impl AgentRunner {
                 let tool_output = match self
                     .registry
                     .dispatch(name, call.function.arguments.clone())
+                    .await
                 {
                     Ok(out) => out,
                     Err(err) => {

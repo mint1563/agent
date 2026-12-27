@@ -1,4 +1,4 @@
-use super::fs_tool;
+use super::{fs_tool, shell_tool};
 use crate::guardrails::approval::ApprovalMode;
 use crate::guardrails::policy::PolicyEngine;
 use crate::ollama::types::{FunctionSchema, ToolDefinition};
@@ -45,15 +45,26 @@ impl ToolRegistry {
                     parameters: fs_tool::list_dir_schema(),
                 },
             },
+            ToolDefinition {
+                kind: "function".to_string(),
+                function: FunctionSchema {
+                    name: "run_shell".to_string(),
+                    description: "Run a shell command inside the workspace.".to_string(),
+                    parameters: shell_tool::run_shell_schema(),
+                },
+            },
         ]
     }
 
-    pub fn dispatch(&self, name: &str, raw_args: Value) -> Result<String> {
+    pub async fn dispatch(&self, name: &str, raw_args: Value) -> Result<String> {
         let args = normalize_arguments(raw_args)?;
         match name {
             "read_file" => fs_tool::exec_read_file(&self.policy, args),
             "write_file" => fs_tool::exec_write_file(&self.policy, args),
             "list_dir" => fs_tool::exec_list_dir(&self.policy, args),
+            "run_shell" => {
+                shell_tool::exec_run_shell(&self.policy, self.approval_mode, args).await
+            }
             other => bail!("unknown tool: {other}"),
         }
     }

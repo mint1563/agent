@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
 use std::time::Duration;
+use tracing::debug;
 
 #[derive(Clone)]
 pub struct OllamaClient {
@@ -23,6 +24,7 @@ struct ModelTag {
 impl OllamaClient {
     pub fn new(base_url: impl Into<String>, timeout_secs: u64) -> Result<Self> {
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(timeout_secs))
             .build()
             .context("failed to build reqwest client")?;
@@ -45,9 +47,18 @@ impl OllamaClient {
             .error_for_status()
             .context("ollama returned non-2xx status")?;
 
-        resp.json::<ChatResponse>()
+        let parsed = resp
+            .json::<ChatResponse>()
             .await
-            .context("failed to decode ChatResponse")
+            .context("failed to decode ChatResponse")?;
+
+        debug!(
+            done = parsed.done,
+            prompt_eval_count = ?parsed.prompt_eval_count,
+            eval_count = ?parsed.eval_count,
+            "received ollama chat response"
+        );
+        Ok(parsed)
     }
 
     pub async fn list_models(&self) -> Result<Vec<String>> {
