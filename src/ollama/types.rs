@@ -19,7 +19,9 @@ pub struct ModelOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(default)]
     pub role: String, // "system" | "user" | "assistant" | "tool"
+    #[serde(default)]
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
@@ -47,7 +49,7 @@ pub struct ToolCall {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionCall {
     pub name: String,
-    pub arguments: Value, // モデルによっては文字列で返るケースがあるため Phase 2 で吸収層を用意
+    pub arguments: Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]

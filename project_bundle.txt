@@ -1,12 +1,15 @@
 === DIRECTORY TREE ===
 .
 ./Cargo.toml
+./apply_updates.sh
 ./prompts
 ./prompts/planner.md
 ./prompts/executor.md
-./prompts/prompts
 ./prompts/reviewer.md
 ./data
+./data/backups
+./data/backups/pre_update_20261227_105812
+./data/backups/pre_update_20261227_111050
 ./data/meetings
 ./data/meetings/meeting-1798294017
 ./readme.md
@@ -41,6 +44,7 @@
 ./src/main.rs
 ./config.toml.example
 ./Cargo.lock
+./apply_updates-v2.sh
 ./project_bundle.txt
 
 ========================================
@@ -122,6 +126,19 @@ FILE: prompts/executor.md
 ========================================
 あなたは実行まとめ担当LLMです。合意された計画に従い、最終回答を日本語で出力してください。
 存在しないファイルや未確認の実行結果を断定しないでください。
+
+ファイルの作成・編集やシェルコマンド実行を提案する場合は、説明文に加えて以下の専用コードブロック形式で出力してください（不要な場合は出力しないでください）。
+
+1. ファイルを作成・上書きする場合（ワークスペース相対パスを指定し、ファイル全文を記載）:
+```file:相対パス
+ファイルの内容全文
+```
+
+2. シェルコマンドを実行する場合:
+```cmd
+実行するコマンド
+```
+
 ========================================
 FILE: prompts/planner.md
 ========================================
@@ -189,11 +206,13 @@ FILE: src/agent/council.rs
 ========================================
 use crate::ollama::client::OllamaClient;
 use crate::ollama::types::{ChatRequest, Message, ModelOptions};
+use crate::storage::audit::AuditLogger;
 use crate::storage::council_log::{ActionProposal, CouncilTurn, MeetingLog};
 use crate::tools::registry::ToolRegistry;
 use anyhow::{Context, Result};
+use std::io::{self, Write};
 use std::path::Path;
-use tracing::info;
+use tracing::debug;
 
 #[derive(Debug, Clone)]
 pub struct CouncilConfig {
@@ -202,6 +221,7 @@ pub struct CouncilConfig {
     pub reviewer_model: String,
     pub executor_model: String,
     pub temperature: f32,
+    pub stream: bool,
     pub planner_prompt: String,
     pub reviewer_prompt: String,
     pub executor_prompt: String,
@@ -209,6 +229,38 @@ pub struct CouncilConfig {
 
 pub fn load_prompt_or_default(path: &Path, fallback: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|_| fallback.to_string())
+}
+
+async fn run_member_turn(
+    client: &OllamaClient,
+    req: &ChatRequest,
+    header: &str,
+    stream: bool,
+) -> Result<String> {
+    println!("\n------------------------------------------------------------");
+    println!("{header}");
+    println!("------------------------------------------------------------");
+    let _ = io::stdout().flush();
+
+    let content = if stream {
+        let resp = client
+            .chat_stream(req, |chunk| {
+                print!("{chunk}");
+                let _ = io::stdout().flush();
+            })
+            .await?;
+        if !resp.message.content.ends_with('\n') {
+            println!();
+        }
+        resp.message.content
+    } else {
+        let resp = client.chat(req).await?;
+        println!("{}", resp.message.content);
+        resp.message.content
+    };
+
+    let _ = io::stdout().flush();
+    Ok(content)
 }
 
 pub async fn run_council_with_log(
@@ -222,9 +274,17 @@ pub async fn run_council_with_log(
     let mut plan = String::new();
     let mut feedback = String::new();
     let mut turns = Vec::new();
+    let mut last_round = 1;
+    let total_rounds = cfg.rounds.max(1);
 
-    for round in 1..=cfg.rounds.max(1) {
-        info!(round, model = %cfg.planner_model, "council planner turn");
+    println!("\n============================================================");
+    println!("[Council Meeting] {meeting_id}");
+    println!("Task: {task}");
+    println!("============================================================");
+
+    for round in 1..=total_rounds {
+        last_round = round;
+        debug!(round, model = %cfg.planner_model, "council planner turn");
         let planner_user = if feedback.is_empty() {
             format!("Workspace:\n{workspace_context}\n\nTask:\n{task}")
         } else {
@@ -233,30 +293,33 @@ pub async fn run_council_with_log(
             )
         };
 
-        let plan_resp = client
-            .chat(&ChatRequest {
-                model: cfg.planner_model.clone(),
-                messages: vec![
-                    Message {
-                        role: "system".to_string(),
-                        content: cfg.planner_prompt.clone(),
-                        tool_calls: None,
-                    },
-                    Message {
-                        role: "user".to_string(),
-                        content: planner_user,
-                        tool_calls: None,
-                    },
-                ],
-                stream: false,
-                tools: vec![],
-                options: Some(ModelOptions {
-                    temperature: cfg.temperature,
-                }),
-            })
+        let planner_header = format!(
+            "[Round {round}/{total_rounds}] Planner ({})",
+            cfg.planner_model
+        );
+        let plan_req = ChatRequest {
+            model: cfg.planner_model.clone(),
+            messages: vec![
+                Message {
+                    role: "system".to_string(),
+                    content: cfg.planner_prompt.clone(),
+                    tool_calls: None,
+                },
+                Message {
+                    role: "user".to_string(),
+                    content: planner_user,
+                    tool_calls: None,
+                },
+            ],
+            stream: cfg.stream,
+            tools: vec![],
+            options: Some(ModelOptions {
+                temperature: cfg.temperature,
+            }),
+        };
+        plan = run_member_turn(client, &plan_req, &planner_header, cfg.stream)
             .await
             .context("planner chat failed")?;
-        plan = plan_resp.message.content;
         turns.push(CouncilTurn {
             round,
             role: "planner".to_string(),
@@ -264,31 +327,34 @@ pub async fn run_council_with_log(
             content: plan.clone(),
         });
 
-        info!(round, model = %cfg.reviewer_model, "council reviewer turn");
-        let rev_resp = client
-            .chat(&ChatRequest {
-                model: cfg.reviewer_model.clone(),
-                messages: vec![
-                    Message {
-                        role: "system".to_string(),
-                        content: cfg.reviewer_prompt.clone(),
-                        tool_calls: None,
-                    },
-                    Message {
-                        role: "user".to_string(),
-                        content: format!("Task:\n{task}\n\nProposed plan:\n{plan}"),
-                        tool_calls: None,
-                    },
-                ],
-                stream: false,
-                tools: vec![],
-                options: Some(ModelOptions {
-                    temperature: cfg.temperature,
-                }),
-            })
+        debug!(round, model = %cfg.reviewer_model, "council reviewer turn");
+        let reviewer_header = format!(
+            "[Round {round}/{total_rounds}] Reviewer ({})",
+            cfg.reviewer_model
+        );
+        let rev_req = ChatRequest {
+            model: cfg.reviewer_model.clone(),
+            messages: vec![
+                Message {
+                    role: "system".to_string(),
+                    content: cfg.reviewer_prompt.clone(),
+                    tool_calls: None,
+                },
+                Message {
+                    role: "user".to_string(),
+                    content: format!("Task:\n{task}\n\nProposed plan:\n{plan}"),
+                    tool_calls: None,
+                },
+            ],
+            stream: cfg.stream,
+            tools: vec![],
+            options: Some(ModelOptions {
+                temperature: cfg.temperature,
+            }),
+        };
+        feedback = run_member_turn(client, &rev_req, &reviewer_header, cfg.stream)
             .await
             .context("reviewer chat failed")?;
-        feedback = rev_resp.message.content;
         turns.push(CouncilTurn {
             round,
             role: "reviewer".to_string(),
@@ -297,40 +363,44 @@ pub async fn run_council_with_log(
         });
 
         if feedback.trim_start().starts_with("APPROVED") {
+            println!("\n>> [Consensus] Reviewer approved the plan at Round {round}.");
             break;
         }
     }
 
-    info!(model = %cfg.executor_model, "council executor turn");
-    let exec_resp = client
-        .chat(&ChatRequest {
-            model: cfg.executor_model.clone(),
-            messages: vec![
-                Message {
-                    role: "system".to_string(),
-                    content: cfg.executor_prompt.clone(),
-                    tool_calls: None,
-                },
-                Message {
-                    role: "user".to_string(),
-                    content: format!(
-                        "Workspace:\n{workspace_context}\n\nTask:\n{task}\n\nAgreed plan:\n{plan}\n\nReviewer notes:\n{feedback}"
-                    ),
-                    tool_calls: None,
-                },
-            ],
-            stream: false,
-            tools: vec![],
-            options: Some(ModelOptions {
-                temperature: cfg.temperature,
-            }),
-        })
+    debug!(model = %cfg.executor_model, "council executor turn");
+    let executor_header = format!(
+        "[Executor] Final Summary & Proposals ({})",
+        cfg.executor_model
+    );
+    let exec_req = ChatRequest {
+        model: cfg.executor_model.clone(),
+        messages: vec![
+            Message {
+                role: "system".to_string(),
+                content: cfg.executor_prompt.clone(),
+                tool_calls: None,
+            },
+            Message {
+                role: "user".to_string(),
+                content: format!(
+                    "Workspace:\n{workspace_context}\n\nTask:\n{task}\n\nAgreed plan:\n{plan}\n\nReviewer notes:\n{feedback}"
+                ),
+                tool_calls: None,
+            },
+        ],
+        stream: cfg.stream,
+        tools: vec![],
+        options: Some(ModelOptions {
+            temperature: cfg.temperature,
+        }),
+    };
+    let final_summary = run_member_turn(client, &exec_req, &executor_header, cfg.stream)
         .await
         .context("executor chat failed")?;
 
-    let final_summary = exec_resp.message.content;
     turns.push(CouncilTurn {
-        round: cfg.rounds.max(1),
+        round: last_round,
         role: "executor".to_string(),
         model: cfg.executor_model.clone(),
         content: final_summary.clone(),
@@ -346,20 +416,24 @@ pub async fn run_council_with_log(
     })
 }
 
-pub fn apply_proposals_from_text(
+pub async fn apply_proposals_from_text(
     registry: &ToolRegistry,
+    audit: Option<&AuditLogger>,
     apply: bool,
     text: &str,
 ) -> Vec<ActionProposal> {
     let mut proposals = Vec::new();
     let mut lines = text.lines().peekable();
+    let mut step_idx = 0usize;
 
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
-        if let Some(path) = trimmed
-            .strip_prefix("```file:")
-            .map(|s| s.trim_end_matches('`').trim())
-        {
+        if let Some(raw_path) = trimmed.strip_prefix("```file:") {
+            let path = raw_path
+                .trim_end_matches('`')
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'');
             let mut body = String::new();
             for l in lines.by_ref() {
                 if l.trim() == "```" {
@@ -368,6 +442,9 @@ pub fn apply_proposals_from_text(
                 body.push_str(l);
                 body.push('\n');
             }
+            if path.is_empty() {
+                continue;
+            }
 
             if !apply {
                 proposals.push(ActionProposal {
@@ -375,31 +452,45 @@ pub fn apply_proposals_from_text(
                     target: path.to_string(),
                     payload: format!("{} bytes", body.len()),
                     applied: false,
-                    result: "skipped (--apply not set)".to_string(),
+                    result: "pending (check with `logs show` and run `logs apply`)".to_string(),
                 });
                 continue;
             }
 
-            let res = registry.dispatch(
-                "write_file",
-                serde_json::json!({ "path": path, "content": body }),
-            );
-            proposals.push(match res {
-                Ok(out) => ActionProposal {
-                    kind: "write_file".to_string(),
-                    target: path.to_string(),
-                    payload: format!("{} bytes", body.len()),
-                    applied: true,
-                    result: out,
-                },
-                Err(e) => ActionProposal {
-                    kind: "write_file".to_string(),
-                    target: path.to_string(),
-                    payload: format!("{} bytes", body.len()),
-                    applied: false,
-                    result: format!("ERROR: {e}"),
-                },
-            });
+            step_idx += 1;
+            let res = registry
+                .dispatch(
+                    "write_file",
+                    serde_json::json!({ "path": path, "content": body }),
+                )
+                .await;
+            match res {
+                Ok(out) => {
+                    if let Some(logger) = audit {
+                        let _ = logger.record(step_idx, "write_file", true, &out);
+                    }
+                    proposals.push(ActionProposal {
+                        kind: "write_file".to_string(),
+                        target: path.to_string(),
+                        payload: format!("{} bytes", body.len()),
+                        applied: true,
+                        result: out,
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("ERROR: {e}");
+                    if let Some(logger) = audit {
+                        let _ = logger.record(step_idx, "write_file", false, &msg);
+                    }
+                    proposals.push(ActionProposal {
+                        kind: "write_file".to_string(),
+                        target: path.to_string(),
+                        payload: format!("{} bytes", body.len()),
+                        applied: false,
+                        result: msg,
+                    });
+                }
+            }
         } else if trimmed == "```cmd" {
             let mut cmd = String::new();
             for l in lines.by_ref() {
@@ -420,28 +511,43 @@ pub fn apply_proposals_from_text(
                     target: cmd.clone(),
                     payload: cmd,
                     applied: false,
-                    result: "skipped (--apply not set)".to_string(),
+                    result: "pending (check with `logs show` and run `logs apply --allow-shell`)"
+                        .to_string(),
                 });
                 continue;
             }
 
-            let res = registry.dispatch("run_shell", serde_json::json!({ "command": cmd }));
-            proposals.push(match res {
-                Ok(out) => ActionProposal {
-                    kind: "run_shell".to_string(),
-                    target: "shell".to_string(),
-                    payload: out.lines().next().unwrap_or("").to_string(),
-                    applied: true,
-                    result: out,
-                },
-                Err(e) => ActionProposal {
-                    kind: "run_shell".to_string(),
-                    target: "shell".to_string(),
-                    payload: String::new(),
-                    applied: false,
-                    result: format!("ERROR: {e}"),
-                },
-            });
+            step_idx += 1;
+            let res = registry
+                .dispatch("run_shell", serde_json::json!({ "command": cmd }))
+                .await;
+            match res {
+                Ok(out) => {
+                    if let Some(logger) = audit {
+                        let _ = logger.record(step_idx, "run_shell", true, &out);
+                    }
+                    proposals.push(ActionProposal {
+                        kind: "run_shell".to_string(),
+                        target: cmd,
+                        payload: out.lines().next().unwrap_or("").to_string(),
+                        applied: true,
+                        result: out,
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("ERROR: {e}");
+                    if let Some(logger) = audit {
+                        let _ = logger.record(step_idx, "run_shell", false, &msg);
+                    }
+                    proposals.push(ActionProposal {
+                        kind: "run_shell".to_string(),
+                        target: cmd,
+                        payload: String::new(),
+                        applied: false,
+                        result: msg,
+                    });
+                }
+            }
         }
     }
 
@@ -458,7 +564,8 @@ use crate::ollama::client::OllamaClient;
 use crate::ollama::types::{ChatRequest, Message, ModelOptions};
 use crate::tools::registry::ToolRegistry;
 use anyhow::Result;
-use tracing::{info, warn};
+use std::io::{self, Write};
+use tracing::{debug, warn};
 
 pub struct AgentRunner {
     config: AppConfig,
@@ -475,7 +582,7 @@ impl AgentRunner {
         }
     }
 
-    pub async fn run(&self, task: &str) -> Result<String> {
+    pub async fn run(&self, task: &str, stream: bool) -> Result<String> {
         let workspace_str = self.config.agent.workspace_dir.display().to_string();
         let mut memory = ConversationMemory::new(
             default_system_prompt(&workspace_str),
@@ -487,6 +594,11 @@ impl AgentRunner {
             content: task.to_string(),
             tool_calls: None,
         });
+
+        println!("\n============================================================");
+        println!("[Agent Run] model={}", self.config.ollama.model);
+        println!("Task: {task}");
+        println!("============================================================");
 
         let tools = self.registry.definitions();
 
@@ -501,10 +613,36 @@ impl AgentRunner {
                 }),
             };
 
-            info!(step, model = %self.config.ollama.model, "sending chat request");
-            let resp = self.client.chat(&req).await?;
-            let msg = resp.message;
+            debug!(step, model = %self.config.ollama.model, "sending chat request");
+            println!("\n------------------------------------------------------------");
+            println!(
+                "[Step {step}/{}] Assistant ({})",
+                self.config.agent.max_steps, self.config.ollama.model
+            );
+            println!("------------------------------------------------------------");
+            let _ = io::stdout().flush();
 
+            let resp = if stream {
+                let r = self
+                    .client
+                    .chat_stream(&req, |chunk| {
+                        print!("{chunk}");
+                        let _ = io::stdout().flush();
+                    })
+                    .await?;
+                if !r.message.content.is_empty() && !r.message.content.ends_with('\n') {
+                    println!();
+                }
+                r
+            } else {
+                let r = self.client.chat(&req).await?;
+                if !r.message.content.is_empty() {
+                    println!("{}", r.message.content);
+                }
+                r
+            };
+
+            let msg = resp.message;
             let tool_calls = msg.tool_calls.clone().unwrap_or_default();
             memory.push(msg.clone());
 
@@ -514,11 +652,13 @@ impl AgentRunner {
 
             for call in tool_calls {
                 let name = &call.function.name;
-                info!(step, tool = %name, "executing tool");
+                debug!(step, tool = %name, "executing tool");
+                println!("\n[Step {step} | Tool Call] {name}({})", call.function.arguments);
 
                 let tool_output = match self
                     .registry
                     .dispatch(name, call.function.arguments.clone())
+                    .await
                 {
                     Ok(out) => out,
                     Err(err) => {
@@ -526,6 +666,13 @@ impl AgentRunner {
                         format!("ERROR: {err}")
                     }
                 };
+
+                let preview: Vec<&str> = tool_output.lines().take(15).collect();
+                println!("[Step {step} | Tool Output]\n{}", preview.join("\n"));
+                let total_lines = tool_output.lines().count();
+                if total_lines > 15 {
+                    println!("... ({total_lines} lines total)");
+                }
 
                 memory.push(Message {
                     role: "tool".to_string(),
@@ -535,10 +682,12 @@ impl AgentRunner {
             }
         }
 
-        Ok(format!(
+        let fallback = format!(
             "Reached max_steps ({}) without a final text response.",
             self.config.agent.max_steps
-        ))
+        );
+        println!("\n{fallback}");
+        Ok(fallback)
     }
 }
 
@@ -878,7 +1027,7 @@ mod tools;
 
 use agent::council::{self, CouncilConfig};
 use agent::loop_runner::AgentRunner;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use config::AppConfig;
 use guardrails::approval::ApprovalMode;
@@ -886,6 +1035,7 @@ use guardrails::policy::PolicyEngine;
 use ollama::client::OllamaClient;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use storage::audit::AuditLogger;
 use storage::council_log::CouncilLogStore;
 use tools::registry::ToolRegistry;
 use tracing_subscriber::EnvFilter;
@@ -913,8 +1063,11 @@ enum Commands {
         council: bool,
         #[arg(long, default_value_t = false)]
         apply: bool,
+        /// Disable live token streaming and print each turn after completion
+        #[arg(long, default_value_t = false)]
+        no_stream: bool,
     },
-    /// Inspect saved council meeting logs
+    /// Inspect or apply saved council meeting logs
     Logs {
         #[command(subcommand)]
         action: LogCommands,
@@ -923,8 +1076,31 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum LogCommands {
+    /// List saved meeting IDs (newest first)
     List,
-    Show { id: String },
+    /// Show a meeting log in Markdown (`latest` supported)
+    Show {
+        #[arg(default_value = "latest")]
+        id: String,
+    },
+    /// Apply file edits / commands from a saved meeting (`latest` supported)
+    Apply {
+        #[arg(default_value = "latest")]
+        id: String,
+        #[arg(long, default_value_t = false)]
+        allow_shell: bool,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+}
+
+fn resolve_approval_mode(require_shell_approval: bool, allow_shell: bool) -> ApprovalMode {
+    match (require_shell_approval, allow_shell) {
+        (true, false) => ApprovalMode::Deny,
+        (true, true) => ApprovalMode::Prompt,
+        (false, false) => ApprovalMode::Prompt,
+        (false, true) => ApprovalMode::Allow,
+    }
 }
 
 #[tokio::main]
@@ -951,17 +1127,16 @@ async fn main() -> Result<()> {
             allow_shell,
             council,
             apply,
+            no_stream,
         } => {
             let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
-            let approval = if !cfg.agent.require_shell_approval || allow_shell {
-                ApprovalMode::Prompt
-            } else {
-                ApprovalMode::Deny
-            };
+            let approval = resolve_approval_mode(cfg.agent.require_shell_approval, allow_shell);
             let registry = ToolRegistry::new(policy.clone(), approval);
+            let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
+            let stream = !no_stream;
 
             if council || cfg.council.enabled {
-                let workspace_ctx = build_workspace_context(policy.workspace_root());
+                let workspace_ctx = build_workspace_context(&policy, &task);
                 let c_cfg = CouncilConfig {
                     rounds: cfg.council.rounds,
                     planner_model: cfg
@@ -980,6 +1155,7 @@ async fn main() -> Result<()> {
                         .clone()
                         .unwrap_or_else(|| cfg.ollama.model.clone()),
                     temperature: cfg.ollama.temperature,
+                    stream,
                     planner_prompt: council::load_prompt_or_default(
                         &cfg.council.planner_prompt_path,
                         "You are a concise planner.",
@@ -1010,18 +1186,43 @@ async fn main() -> Result<()> {
                 )
                 .await?;
 
-                log.proposals =
-                    council::apply_proposals_from_text(&registry, apply, &log.final_summary);
+                log.proposals = council::apply_proposals_from_text(
+                    &registry,
+                    Some(&audit),
+                    apply,
+                    &log.final_summary,
+                )
+                .await;
+
+                if apply && !log.proposals.is_empty() {
+                    println!("\n------------------------------------------------------------");
+                    println!("[Applied Proposals]");
+                    println!("------------------------------------------------------------");
+                    for p in &log.proposals {
+                        println!(
+                            "- [{}] {} (applied={}) -> {}",
+                            p.kind, p.target, p.applied, p.result
+                        );
+                    }
+                }
 
                 let store = CouncilLogStore::new(&cfg.storage.db_path)?;
                 let saved_dir = store.save(&log)?;
 
-                println!("{}", log.final_summary);
-                println!("\n[meeting log saved: {}]", saved_dir.display());
+                println!("\n============================================================");
+                println!("[meeting log saved: {}]", saved_dir.display());
+                if !log.proposals.is_empty() && !apply {
+                    println!(
+                        "[{}件の未適用提案があります] 確認: `cargo run -- logs show {}` / 適用: `cargo run -- logs apply {}`",
+                        log.proposals.len(),
+                        log.id,
+                        log.id
+                    );
+                }
+                println!("============================================================");
             } else {
                 let runner = AgentRunner::new(cfg, client, registry);
-                let result = runner.run(&task).await?;
-                println!("{result}");
+                let _ = runner.run(&task, stream).await?;
             }
         }
         Commands::Logs { action } => {
@@ -1035,6 +1236,50 @@ async fn main() -> Result<()> {
                 LogCommands::Show { id } => {
                     println!("{}", store.load_markdown(&id)?);
                 }
+                LogCommands::Apply {
+                    id,
+                    allow_shell,
+                    force,
+                } => {
+                    let mut log = store.load(&id)?;
+                    if log.proposals.iter().any(|p| p.applied) && !force {
+                        bail!(
+                            "{} には適用済みの提案があります。再適用する場合は `--force` を付けてください。",
+                            log.id
+                        );
+                    }
+
+                    let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
+                    let approval =
+                        resolve_approval_mode(cfg.agent.require_shell_approval, allow_shell);
+                    let registry = ToolRegistry::new(policy, approval);
+                    let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
+
+                    let proposals = council::apply_proposals_from_text(
+                        &registry,
+                        Some(&audit),
+                        true,
+                        &log.final_summary,
+                    )
+                    .await;
+
+                    if proposals.is_empty() {
+                        println!(
+                            "{} には適用可能な `file:` / `cmd` ブロックがありません。",
+                            log.id
+                        );
+                    } else {
+                        for p in &proposals {
+                            println!(
+                                "[{}] {} (applied={}) -> {}",
+                                p.kind, p.target, p.applied, p.result
+                            );
+                        }
+                        log.proposals = proposals;
+                        let saved_dir = store.save(&log)?;
+                        println!("[updated meeting log: {}]", saved_dir.display());
+                    }
+                }
             }
         }
     }
@@ -1042,24 +1287,83 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn build_workspace_context(root: &Path) -> String {
+fn build_workspace_context(policy: &PolicyEngine, task: &str) -> String {
+    let root = policy.workspace_root();
+    let mut files = Vec::new();
+    collect_workspace_files(root, root, 0, &mut files);
+    files.sort();
+
+    let mut ctx = String::new();
+    ctx.push_str("Workspace files:\n");
+    for f in files.iter().take(80) {
+        ctx.push_str(&format!("- {f}\n"));
+    }
+
     let cargo = std::fs::read_to_string(root.join("Cargo.toml"))
         .unwrap_or_default()
         .lines()
-        .take(40)
+        .take(50)
         .collect::<Vec<_>>()
         .join("\n");
-    format!("Cargo.toml (head):\n{cargo}")
+    if !cargo.is_empty() {
+        ctx.push_str(&format!("\nCargo.toml (head):\n{cargo}\n"));
+    }
+
+    // タスク文字列で言及されている既存ファイル（最大3件・各150行まで）を添付
+    let mut attached = 0usize;
+    for rel in &files {
+        if rel == "Cargo.toml" || attached >= 3 {
+            continue;
+        }
+        let file_name = Path::new(rel)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("");
+        if task.contains(rel.as_str()) || (!file_name.is_empty() && task.contains(file_name)) {
+            if let Ok(raw) = std::fs::read_to_string(root.join(rel)) {
+                let snippet: String = raw.lines().take(150).collect::<Vec<_>>().join("\n");
+                let masked = policy.mask_secrets(&snippet);
+                ctx.push_str(&format!("\nFile `{rel}` (head):\n{masked}\n"));
+                attached += 1;
+            }
+        }
+    }
+
+    ctx
+}
+
+fn collect_workspace_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches!(name.as_str(), ".git" | "target" | "data" | "project_bundle.txt")
+            || (name.starts_with("apply_updates") && name.ends_with(".sh"))
+        {
+            continue;
+        }
+        if path.is_dir() {
+            collect_workspace_files(root, &path, depth + 1, out);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
 }
 
 ========================================
 FILE: src/ollama/client.rs
 ========================================
-use super::types::{ChatRequest, ChatResponse};
-use anyhow::{Context, Result};
+use super::types::{ChatRequest, ChatResponse, Message, ToolCall};
+use anyhow::{bail, Context, Result};
 use reqwest::Client;
 use serde::Deserialize;
 use std::time::Duration;
+use tracing::debug;
 
 #[derive(Clone)]
 pub struct OllamaClient {
@@ -1077,9 +1381,24 @@ struct ModelTag {
     name: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct StreamChunk {
+    #[serde(default)]
+    message: Option<Message>,
+    #[serde(default)]
+    done: bool,
+    #[serde(default)]
+    prompt_eval_count: Option<u64>,
+    #[serde(default)]
+    eval_count: Option<u64>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
 impl OllamaClient {
     pub fn new(base_url: impl Into<String>, timeout_secs: u64) -> Result<Self> {
         let http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(timeout_secs))
             .build()
             .context("failed to build reqwest client")?;
@@ -1102,9 +1421,106 @@ impl OllamaClient {
             .error_for_status()
             .context("ollama returned non-2xx status")?;
 
-        resp.json::<ChatResponse>()
+        let parsed = resp
+            .json::<ChatResponse>()
             .await
-            .context("failed to decode ChatResponse")
+            .context("failed to decode ChatResponse")?;
+
+        debug!(
+            done = parsed.done,
+            prompt_eval_count = ?parsed.prompt_eval_count,
+            eval_count = ?parsed.eval_count,
+            "received ollama chat response"
+        );
+        Ok(parsed)
+    }
+
+    /// NDJSON ストリームを逐次読み取り、生成トークンごとに `on_chunk` を呼び出す
+    pub async fn chat_stream<F>(&self, req: &ChatRequest, mut on_chunk: F) -> Result<ChatResponse>
+    where
+        F: FnMut(&str),
+    {
+        let mut stream_req = req.clone();
+        stream_req.stream = true;
+
+        let url = format!("{}/api/chat", self.base_url);
+        let mut resp = self
+            .http
+            .post(&url)
+            .json(&stream_req)
+            .send()
+            .await
+            .with_context(|| format!("request failed: {url}"))?
+            .error_for_status()
+            .context("ollama returned non-2xx status")?;
+
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut role = String::from("assistant");
+        let mut full_content = String::new();
+        let mut tool_calls = Vec::new();
+        let mut last_done = false;
+        let mut prompt_eval_count = None;
+        let mut eval_count = None;
+
+        while let Some(bytes) = resp
+            .chunk()
+            .await
+            .context("failed while reading ollama response stream")?
+        {
+            buffer.extend_from_slice(&bytes);
+            while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = buffer.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes);
+                apply_stream_line(
+                    &line,
+                    &mut role,
+                    &mut full_content,
+                    &mut tool_calls,
+                    &mut last_done,
+                    &mut prompt_eval_count,
+                    &mut eval_count,
+                    &mut on_chunk,
+                )?;
+            }
+        }
+
+        if !buffer.is_empty() {
+            let rem = String::from_utf8_lossy(&buffer);
+            apply_stream_line(
+                &rem,
+                &mut role,
+                &mut full_content,
+                &mut tool_calls,
+                &mut last_done,
+                &mut prompt_eval_count,
+                &mut eval_count,
+                &mut on_chunk,
+            )?;
+        }
+
+        let final_resp = ChatResponse {
+            message: Message {
+                role,
+                content: full_content,
+                tool_calls: if tool_calls.is_empty() {
+                    None
+                } else {
+                    Some(tool_calls)
+                },
+            },
+            done: last_done,
+            prompt_eval_count,
+            eval_count,
+        };
+
+        debug!(
+            done = final_resp.done,
+            prompt_eval_count = ?final_resp.prompt_eval_count,
+            eval_count = ?final_resp.eval_count,
+            "completed ollama chat stream"
+        );
+
+        Ok(final_resp)
     }
 
     pub async fn list_models(&self) -> Result<Vec<String>> {
@@ -1123,6 +1539,54 @@ impl OllamaClient {
 
         Ok(resp.models.into_iter().map(|m| m.name).collect())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_stream_line<F>(
+    line: &str,
+    role: &mut String,
+    full_content: &mut String,
+    tool_calls: &mut Vec<ToolCall>,
+    last_done: &mut bool,
+    prompt_eval_count: &mut Option<u64>,
+    eval_count: &mut Option<u64>,
+    on_chunk: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&str),
+{
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let part: StreamChunk = serde_json::from_str(trimmed)
+        .with_context(|| format!("failed to decode streamed ChatResponse line: {trimmed}"))?;
+
+    if let Some(err) = part.error {
+        bail!("ollama stream error: {err}");
+    }
+    if let Some(msg) = part.message {
+        if !msg.role.is_empty() {
+            *role = msg.role;
+        }
+        if !msg.content.is_empty() {
+            on_chunk(&msg.content);
+            full_content.push_str(&msg.content);
+        }
+        if let Some(calls) = msg.tool_calls {
+            tool_calls.extend(calls);
+        }
+    }
+    if part.done {
+        *last_done = true;
+    }
+    if part.prompt_eval_count.is_some() {
+        *prompt_eval_count = part.prompt_eval_count;
+    }
+    if part.eval_count.is_some() {
+        *eval_count = part.eval_count;
+    }
+    Ok(())
 }
 
 ========================================
@@ -1155,7 +1619,9 @@ pub struct ModelOptions {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    #[serde(default)]
     pub role: String, // "system" | "user" | "assistant" | "tool"
+    #[serde(default)]
     pub content: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
@@ -1183,7 +1649,7 @@ pub struct ToolCall {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionCall {
     pub name: String,
-    pub arguments: Value, // モデルによっては文字列で返るケースがあるため Phase 2 で吸収層を用意
+    pub arguments: Value,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1286,6 +1752,7 @@ pub struct MeetingLog {
     pub created_at_unix_secs: u64,
     pub task: String,
     pub turns: Vec<CouncilTurn>,
+    #[serde(default)]
     pub proposals: Vec<ActionProposal>,
     pub final_summary: String,
 }
@@ -1340,7 +1807,27 @@ impl CouncilLogStore {
         Ok(ids)
     }
 
-    pub fn load_markdown(&self, id: &str) -> Result<String> {
+    pub fn resolve_id(&self, id_or_latest: &str) -> Result<String> {
+        if id_or_latest == "latest" {
+            self.list_ids()?
+                .into_iter()
+                .next()
+                .context("no meeting logs found yet")
+        } else {
+            Ok(id_or_latest.to_string())
+        }
+    }
+
+    pub fn load(&self, id_or_latest: &str) -> Result<MeetingLog> {
+        let id = self.resolve_id(id_or_latest)?;
+        let json_path = self.root_dir.join(&id).join("log.json");
+        let raw = fs::read_to_string(&json_path)
+            .with_context(|| format!("meeting log json not found: {}", json_path.display()))?;
+        serde_json::from_str(&raw).context("failed to parse meeting log.json")
+    }
+
+    pub fn load_markdown(&self, id_or_latest: &str) -> Result<String> {
+        let id = self.resolve_id(id_or_latest)?;
         let md_path = self.root_dir.join(id).join("meeting.md");
         fs::read_to_string(&md_path)
             .with_context(|| format!("meeting log not found: {}", md_path.display()))
@@ -1363,11 +1850,15 @@ impl CouncilLogStore {
         }
 
         if !log.proposals.is_empty() {
-            out.push_str("## 編集・コマンド実行記録\n\n");
+            out.push_str("## 編集・コマンド提案と実行記録\n\n");
             for p in &log.proposals {
                 out.push_str(&format!(
-                    "- **{}** `{}` (applied={}): {}\n",
-                    p.kind, p.target, p.applied, p.result
+                    "- **{}** `{}` [{}] (`applied={}`)\n  - result: `{}`\n",
+                    p.kind,
+                    p.target,
+                    p.payload,
+                    p.applied,
+                    p.result.replace('\n', " / ")
                 ));
             }
             out.push('\n');
@@ -1513,11 +2004,12 @@ FILE: src/tools/mod.rs
 ========================================
 pub mod fs_tool;
 pub mod registry;
+pub mod shell_tool;
 
 ========================================
 FILE: src/tools/registry.rs
 ========================================
-use super::fs_tool;
+use super::{fs_tool, shell_tool};
 use crate::guardrails::approval::ApprovalMode;
 use crate::guardrails::policy::PolicyEngine;
 use crate::ollama::types::{FunctionSchema, ToolDefinition};
@@ -1564,15 +2056,26 @@ impl ToolRegistry {
                     parameters: fs_tool::list_dir_schema(),
                 },
             },
+            ToolDefinition {
+                kind: "function".to_string(),
+                function: FunctionSchema {
+                    name: "run_shell".to_string(),
+                    description: "Run a shell command inside the workspace.".to_string(),
+                    parameters: shell_tool::run_shell_schema(),
+                },
+            },
         ]
     }
 
-    pub fn dispatch(&self, name: &str, raw_args: Value) -> Result<String> {
+    pub async fn dispatch(&self, name: &str, raw_args: Value) -> Result<String> {
         let args = normalize_arguments(raw_args)?;
         match name {
             "read_file" => fs_tool::exec_read_file(&self.policy, args),
             "write_file" => fs_tool::exec_write_file(&self.policy, args),
             "list_dir" => fs_tool::exec_list_dir(&self.policy, args),
+            "run_shell" => {
+                shell_tool::exec_run_shell(&self.policy, self.approval_mode, args).await
+            }
             other => bail!("unknown tool: {other}"),
         }
     }
@@ -1634,7 +2137,7 @@ pub async fn exec_run_shell(
     }
 
     policy.check_command(cmd)?;
-    let cwd = policy.workspace_root_display();
+    let cwd = policy.workspace_root().display().to_string();
     confirm_shell_execution(approval_mode, cmd, &cwd)?;
 
     let timeout = Duration::from_secs(parsed.timeout_secs.clamp(1, 300));

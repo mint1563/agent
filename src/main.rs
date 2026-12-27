@@ -43,6 +43,9 @@ enum Commands {
         council: bool,
         #[arg(long, default_value_t = false)]
         apply: bool,
+        /// Disable live token streaming and print each turn after completion
+        #[arg(long, default_value_t = false)]
+        no_stream: bool,
     },
     /// Inspect or apply saved council meeting logs
     Logs {
@@ -104,11 +107,13 @@ async fn main() -> Result<()> {
             allow_shell,
             council,
             apply,
+            no_stream,
         } => {
             let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
             let approval = resolve_approval_mode(cfg.agent.require_shell_approval, allow_shell);
             let registry = ToolRegistry::new(policy.clone(), approval);
             let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
+            let stream = !no_stream;
 
             if council || cfg.council.enabled {
                 let workspace_ctx = build_workspace_context(&policy, &task);
@@ -130,6 +135,7 @@ async fn main() -> Result<()> {
                         .clone()
                         .unwrap_or_else(|| cfg.ollama.model.clone()),
                     temperature: cfg.ollama.temperature,
+                    stream,
                     planner_prompt: council::load_prompt_or_default(
                         &cfg.council.planner_prompt_path,
                         "You are a concise planner.",
@@ -168,11 +174,23 @@ async fn main() -> Result<()> {
                 )
                 .await;
 
+                if apply && !log.proposals.is_empty() {
+                    println!("\n------------------------------------------------------------");
+                    println!("[Applied Proposals]");
+                    println!("------------------------------------------------------------");
+                    for p in &log.proposals {
+                        println!(
+                            "- [{}] {} (applied={}) -> {}",
+                            p.kind, p.target, p.applied, p.result
+                        );
+                    }
+                }
+
                 let store = CouncilLogStore::new(&cfg.storage.db_path)?;
                 let saved_dir = store.save(&log)?;
 
-                println!("{}", log.final_summary);
-                println!("\n[meeting log saved: {}]", saved_dir.display());
+                println!("\n============================================================");
+                println!("[meeting log saved: {}]", saved_dir.display());
                 if !log.proposals.is_empty() && !apply {
                     println!(
                         "[{}件の未適用提案があります] 確認: `cargo run -- logs show {}` / 適用: `cargo run -- logs apply {}`",
@@ -181,10 +199,10 @@ async fn main() -> Result<()> {
                         log.id
                     );
                 }
+                println!("============================================================");
             } else {
                 let runner = AgentRunner::new(cfg, client, registry);
-                let result = runner.run(&task).await?;
-                println!("{result}");
+                let _ = runner.run(&task, stream).await?;
             }
         }
         Commands::Logs { action } => {
@@ -304,10 +322,9 @@ fn collect_workspace_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if matches!(
-            name.as_str(),
-            ".git" | "target" | "data" | "project_bundle.txt" | "apply_updates.sh"
-        ) {
+        if matches!(name.as_str(), ".git" | "target" | "data" | "project_bundle.txt")
+            || (name.starts_with("apply_updates") && name.ends_with(".sh"))
+        {
             continue;
         }
         if path.is_dir() {
