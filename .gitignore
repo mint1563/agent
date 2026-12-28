@@ -31,4 +31,6 @@ Desktop.ini
 *~
 .idea/
 
+/.gitignore
 data/
+examples/
