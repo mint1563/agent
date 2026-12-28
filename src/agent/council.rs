@@ -14,7 +14,7 @@ pub struct CouncilConfig {
     pub planner_model: String,
     pub reviewer_model: String,
     pub executor_model: String,
-    pub temperature: f32,
+    pub options: ModelOptions,
     pub stream: bool,
     pub planner_prompt: String,
     pub reviewer_prompt: String,
@@ -23,6 +23,34 @@ pub struct CouncilConfig {
 
 pub fn load_prompt_or_default(path: &Path, fallback: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|_| fallback.to_string())
+}
+
+fn clean_approval_line(line: &str) -> String {
+    line.trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '*' | '`' | '#' | '>' | '-' | '[' | ']' | '(' | ')' | '「' | '」' | ':' | '：' | ' '
+            )
+        })
+        .to_ascii_uppercase()
+}
+
+fn is_approved(feedback: &str) -> bool {
+    let lines: Vec<&str> = feedback
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if let Some(first) = lines.first() {
+        if clean_approval_line(first).starts_with("APPROVED") {
+            return true;
+        }
+    }
+    lines.iter().any(|l| {
+        let c = clean_approval_line(l);
+        c == "APPROVED" || c.starts_with("APPROVED ") || c.starts_with("APPROVED(")
+    })
 }
 
 async fn run_member_turn(
@@ -107,19 +135,24 @@ pub async fn run_council_with_log(
             ],
             stream: cfg.stream,
             tools: vec![],
-            options: Some(ModelOptions {
-                temperature: cfg.temperature,
-            }),
+            options: Some(cfg.options.clone()),
         };
-        plan = run_member_turn(client, &plan_req, &planner_header, cfg.stream)
+        let new_plan = run_member_turn(client, &plan_req, &planner_header, cfg.stream)
             .await
             .context("planner chat failed")?;
+        let plan_unchanged = !plan.is_empty() && new_plan.trim() == plan.trim();
+        plan = new_plan;
         turns.push(CouncilTurn {
             round,
             role: "planner".to_string(),
             model: cfg.planner_model.clone(),
             content: plan.clone(),
         });
+
+        if plan_unchanged {
+            println!("\n>> [Consensus] Plan converged with no further changes; proceeding to Executor.");
+            break;
+        }
 
         debug!(round, model = %cfg.reviewer_model, "council reviewer turn");
         let reviewer_header = format!(
@@ -142,9 +175,7 @@ pub async fn run_council_with_log(
             ],
             stream: cfg.stream,
             tools: vec![],
-            options: Some(ModelOptions {
-                temperature: cfg.temperature,
-            }),
+            options: Some(cfg.options.clone()),
         };
         feedback = run_member_turn(client, &rev_req, &reviewer_header, cfg.stream)
             .await
@@ -156,7 +187,7 @@ pub async fn run_council_with_log(
             content: feedback.clone(),
         });
 
-        if feedback.trim_start().starts_with("APPROVED") {
+        if is_approved(&feedback) {
             println!("\n>> [Consensus] Reviewer approved the plan at Round {round}.");
             break;
         }
@@ -185,9 +216,7 @@ pub async fn run_council_with_log(
         ],
         stream: cfg.stream,
         tools: vec![],
-        options: Some(ModelOptions {
-            temperature: cfg.temperature,
-        }),
+        options: Some(cfg.options.clone()),
     };
     let final_summary = run_member_turn(client, &exec_req, &executor_header, cfg.stream)
         .await
@@ -210,6 +239,48 @@ pub async fn run_council_with_log(
     })
 }
 
+fn parse_fence_open<'a>(trimmed: &'a str, tag: &str) -> Option<(usize, &'a str)> {
+    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+    if ticks < 3 {
+        return None;
+    }
+    let rest = &trimmed[ticks..];
+    rest.strip_prefix(tag).map(|after| (ticks, after))
+}
+
+fn read_fenced_block<'a, I>(lines: &mut I, fence_ticks: usize) -> (String, bool)
+where
+    I: Iterator<Item = &'a str>,
+{
+    let closing_fence = "`".repeat(fence_ticks);
+    let mut body = String::new();
+    let mut nested_triple = false;
+    let mut closed = false;
+
+    for l in lines {
+        let t = l.trim();
+        if fence_ticks == 3 {
+            if !nested_triple {
+                if t == "```" {
+                    closed = true;
+                    break;
+                } else if t.starts_with("```") && t.len() > 3 {
+                    nested_triple = true;
+                }
+            } else if t == "```" {
+                nested_triple = false;
+            }
+        } else if t == closing_fence {
+            closed = true;
+            break;
+        }
+        body.push_str(l);
+        body.push('\n');
+    }
+
+    (body, closed)
+}
+
 pub async fn apply_proposals_from_text(
     registry: &ToolRegistry,
     audit: Option<&AuditLogger>,
@@ -217,26 +288,30 @@ pub async fn apply_proposals_from_text(
     text: &str,
 ) -> Vec<ActionProposal> {
     let mut proposals = Vec::new();
-    let mut lines = text.lines().peekable();
+    let mut lines = text.lines();
     let mut step_idx = 0usize;
 
     while let Some(line) = lines.next() {
         let trimmed = line.trim();
-        if let Some(raw_path) = trimmed.strip_prefix("```file:") {
+        if let Some((ticks, raw_path)) = parse_fence_open(trimmed, "file:") {
             let path = raw_path
                 .trim_end_matches('`')
                 .trim()
                 .trim_matches('"')
                 .trim_matches('\'');
-            let mut body = String::new();
-            for l in lines.by_ref() {
-                if l.trim() == "```" {
-                    break;
-                }
-                body.push_str(l);
-                body.push('\n');
-            }
+            let (body, closed) = read_fenced_block(&mut lines, ticks);
             if path.is_empty() {
+                continue;
+            }
+            if !closed {
+                proposals.push(ActionProposal {
+                    kind: "write_file".to_string(),
+                    target: path.to_string(),
+                    payload: format!("{} bytes (unclosed)", body.len()),
+                    applied: false,
+                    result: "ERROR: 提案コードブロックが閉じられていないため適用をスキップしました"
+                        .to_string(),
+                });
                 continue;
             }
 
@@ -285,17 +360,24 @@ pub async fn apply_proposals_from_text(
                     });
                 }
             }
-        } else if trimmed == "```cmd" {
-            let mut cmd = String::new();
-            for l in lines.by_ref() {
-                if l.trim() == "```" {
-                    break;
-                }
-                cmd.push_str(l);
-                cmd.push('\n');
+        } else if let Some((ticks, after_cmd)) = parse_fence_open(trimmed, "cmd") {
+            if !after_cmd.trim().is_empty() {
+                continue;
             }
-            let cmd = cmd.trim().to_string();
+            let (raw_cmd, closed) = read_fenced_block(&mut lines, ticks);
+            let cmd = raw_cmd.trim().to_string();
             if cmd.is_empty() {
+                continue;
+            }
+            if !closed {
+                proposals.push(ActionProposal {
+                    kind: "run_shell".to_string(),
+                    target: cmd.clone(),
+                    payload: cmd,
+                    applied: false,
+                    result: "ERROR: コマンドブロックが閉じられていないため実行をスキップしました"
+                        .to_string(),
+                });
                 continue;
             }
 

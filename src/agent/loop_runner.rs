@@ -2,7 +2,7 @@ use super::memory::ConversationMemory;
 use super::prompt::default_system_prompt;
 use crate::config::AppConfig;
 use crate::ollama::client::OllamaClient;
-use crate::ollama::types::{ChatRequest, Message, ModelOptions};
+use crate::ollama::types::{ChatRequest, Message};
 use crate::tools::registry::ToolRegistry;
 use anyhow::Result;
 use std::io::{self, Write};
@@ -42,6 +42,8 @@ impl AgentRunner {
         println!("============================================================");
 
         let tools = self.registry.definitions();
+        let options = self.config.ollama.model_options();
+        let mut last_tool_signature: Option<String> = None;
 
         for step in 1..=self.config.agent.max_steps {
             let req = ChatRequest {
@@ -49,9 +51,7 @@ impl AgentRunner {
                 messages: memory.messages().to_vec(),
                 stream: false,
                 tools: tools.clone(),
-                options: Some(ModelOptions {
-                    temperature: self.config.ollama.temperature,
-                }),
+                options: Some(options.clone()),
             };
 
             debug!(step, model = %self.config.ollama.model, "sending chat request");
@@ -93,18 +93,25 @@ impl AgentRunner {
 
             for call in tool_calls {
                 let name = &call.function.name;
+                let sig = format!("{name}:{}", call.function.arguments);
                 debug!(step, tool = %name, "executing tool");
                 println!("\n[Step {step} | Tool Call] {name}({})", call.function.arguments);
 
-                let tool_output = match self
-                    .registry
-                    .dispatch(name, call.function.arguments.clone())
-                    .await
-                {
-                    Ok(out) => out,
-                    Err(err) => {
-                        warn!(tool = %name, error = %err, "tool execution failed");
-                        format!("ERROR: {err}")
+                let tool_output = if last_tool_signature.as_deref() == Some(sig.as_str()) {
+                    warn!(tool = %name, "duplicate consecutive tool call suppressed");
+                    "直前のステップと同一の引数で既に実行済みです。既存の結果を使って次の手順に進むか、最終回答を日本語でまとめてください。".to_string()
+                } else {
+                    last_tool_signature = Some(sig);
+                    match self
+                        .registry
+                        .dispatch(name, call.function.arguments.clone())
+                        .await
+                    {
+                        Ok(out) => out,
+                        Err(err) => {
+                            warn!(tool = %name, error = %err, "tool execution failed");
+                            format!("ERROR: {err}")
+                        }
                     }
                 };
 

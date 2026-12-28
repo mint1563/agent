@@ -1,8 +1,14 @@
 [ollama]
 base_url = "http://127.0.0.1:11434"
-model = "llama3.2:latest"
+model = "gemma4:e4b"
 timeout_secs = 604800
+stream_idle_timeout_secs = 604800
 temperature = 0.2
+num_ctx = 8192
+num_predict = 1536
+repeat_penalty = 1.18
+repeat_last_n = 256
+top_p = 0.9
 
 [agent]
 max_steps = 12
@@ -21,9 +27,9 @@ audit_log_path = "./data/audit.jsonl"
 [council]
 enabled = true
 rounds = 2
-planner_model = "llama3.2:latest"
-reviewer_model = "llama3.2:latest"
-executor_model = "llama3.2:latest"
+planner_model = "gemma4:e4b"
+reviewer_model = "gemma4:e4b"
+executor_model = "gemma4:e4b"
 planner_prompt_path = "./prompts/planner.md"
 reviewer_prompt_path = "./prompts/reviewer.md"
 executor_prompt_path = "./prompts/executor.md"

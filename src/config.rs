@@ -1,3 +1,4 @@
+use crate::ollama::types::ModelOptions;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,32 @@ pub struct OllamaConfig {
     pub base_url: String,
     pub model: String,
     pub timeout_secs: u64,
+    #[serde(default = "default_stream_idle_timeout_secs")]
+    pub stream_idle_timeout_secs: u64,
     pub temperature: f32,
+    #[serde(default = "default_num_ctx")]
+    pub num_ctx: u32,
+    #[serde(default = "default_num_predict")]
+    pub num_predict: i32,
+    #[serde(default = "default_repeat_penalty")]
+    pub repeat_penalty: f32,
+    #[serde(default = "default_repeat_last_n")]
+    pub repeat_last_n: i32,
+    #[serde(default = "default_top_p")]
+    pub top_p: f32,
+}
+
+impl OllamaConfig {
+    pub fn model_options(&self) -> ModelOptions {
+        ModelOptions {
+            temperature: self.temperature,
+            num_ctx: Some(self.num_ctx),
+            num_predict: Some(self.num_predict),
+            repeat_penalty: Some(self.repeat_penalty),
+            repeat_last_n: Some(self.repeat_last_n),
+            top_p: Some(self.top_p),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -64,6 +90,24 @@ pub struct CouncilFileConfig {
     pub executor_prompt_path: PathBuf,
 }
 
+fn default_stream_idle_timeout_secs() -> u64 {
+    604_800
+}
+fn default_num_ctx() -> u32 {
+    8192
+}
+fn default_num_predict() -> i32 {
+    1536
+}
+fn default_repeat_penalty() -> f32 {
+    1.18
+}
+fn default_repeat_last_n() -> i32 {
+    256
+}
+fn default_top_p() -> f32 {
+    0.9
+}
 fn default_council_rounds() -> usize {
     1
 }
@@ -101,6 +145,19 @@ impl AppConfig {
         ensure!(
             self.ollama.timeout_secs > 0,
             "ollama.timeout_secs must be > 0"
+        );
+        ensure!(
+            self.ollama.stream_idle_timeout_secs > 0,
+            "ollama.stream_idle_timeout_secs must be > 0"
+        );
+        ensure!(self.ollama.num_ctx >= 512, "ollama.num_ctx must be >= 512");
+        ensure!(
+            self.ollama.num_predict > 0,
+            "ollama.num_predict must be > 0"
+        );
+        ensure!(
+            self.ollama.repeat_penalty >= 1.0,
+            "ollama.repeat_penalty must be >= 1.0"
         );
         ensure!(self.agent.max_steps > 0, "agent.max_steps must be > 0");
         Ok(())

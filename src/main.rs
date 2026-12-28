@@ -93,7 +93,11 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let cfg = AppConfig::load(&cli.config)?;
-    let client = OllamaClient::new(&cfg.ollama.base_url, cfg.ollama.timeout_secs)?;
+    let client = OllamaClient::with_stream_idle_timeout(
+        &cfg.ollama.base_url,
+        cfg.ollama.timeout_secs,
+        cfg.ollama.stream_idle_timeout_secs,
+    )?;
 
     match cli.command {
         Commands::Models => {
@@ -134,7 +138,7 @@ async fn main() -> Result<()> {
                         .executor_model
                         .clone()
                         .unwrap_or_else(|| cfg.ollama.model.clone()),
-                    temperature: cfg.ollama.temperature,
+                    options: cfg.ollama.model_options(),
                     stream,
                     planner_prompt: council::load_prompt_or_default(
                         &cfg.council.planner_prompt_path,
@@ -273,8 +277,14 @@ fn build_workspace_context(policy: &PolicyEngine, task: &str) -> String {
     collect_workspace_files(root, root, 0, &mut files);
     files.sort();
 
+    let os_hint = if cfg!(target_os = "windows") {
+        "windows (cmd.exe)"
+    } else {
+        std::env::consts::OS
+    };
+
     let mut ctx = String::new();
-    ctx.push_str("Workspace files:\n");
+    ctx.push_str(&format!("Runtime OS: {os_hint}\nWorkspace files:\n"));
     for f in files.iter().take(80) {
         ctx.push_str(&format!("- {f}\n"));
     }
@@ -322,8 +332,9 @@ fn collect_workspace_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if matches!(name.as_str(), ".git" | "target" | "data" | "project_bundle.txt")
-            || (name.starts_with("apply_updates") && name.ends_with(".sh"))
+        if matches!(name.as_str(), ".git" | "target" | "data")
+            || (name.starts_with("project_bundle") && name.ends_with(".txt"))
+            || (name.starts_with("apply_updates") && (name.ends_with(".sh") || name.ends_with(".ps1")))
         {
             continue;
         }
