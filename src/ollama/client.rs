@@ -37,6 +37,7 @@ struct StreamChunk {
 }
 
 impl OllamaClient {
+    #[allow(dead_code)]
     pub fn new(base_url: impl Into<String>, timeout_secs: u64) -> Result<Self> {
         Self::with_stream_idle_timeout(base_url, timeout_secs, timeout_secs)
     }
@@ -83,6 +84,7 @@ impl OllamaClient {
                 "repetition detected in non-stream response; truncating repeated tail"
             );
             parsed.message.content.truncate(cutoff);
+            parsed.truncated_by_repetition = true;
         }
 
         debug!(
@@ -211,12 +213,14 @@ impl OllamaClient {
             done: last_done,
             prompt_eval_count,
             eval_count,
+            truncated_by_repetition: aborted_by_repetition,
         };
 
         debug!(
             done = final_resp.done,
             prompt_eval_count = ?final_resp.prompt_eval_count,
             eval_count = ?final_resp.eval_count,
+            truncated_by_repetition = final_resp.truncated_by_repetition,
             "completed ollama chat stream"
         );
 

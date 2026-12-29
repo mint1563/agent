@@ -21,6 +21,7 @@ project_bundle*.txt
 agent_project*.zip
 apply_updates*.sh
 apply_updates*.ps1
+apply_phase*.ps1
 
 # OS & editor metadata
 .DS_Store

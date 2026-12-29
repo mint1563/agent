@@ -7,16 +7,15 @@ mod tools;
 
 use agent::council::{self, CouncilConfig};
 use agent::loop_runner::AgentRunner;
-use anyhow::{bail, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 use config::AppConfig;
 use guardrails::approval::ApprovalMode;
 use guardrails::policy::PolicyEngine;
 use ollama::client::OllamaClient;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use storage::audit::AuditLogger;
-use storage::council_log::CouncilLogStore;
+use storage::run_store::{self, RunStore};
 use tools::registry::ToolRegistry;
 use tracing_subscriber::EnvFilter;
 
@@ -41,13 +40,16 @@ enum Commands {
         allow_shell: bool,
         #[arg(long, default_value_t = false)]
         council: bool,
+        /// Run in single-agent tool-calling loop mode even if council.enabled = true
+        #[arg(long, default_value_t = false)]
+        no_council: bool,
         #[arg(long, default_value_t = false)]
         apply: bool,
         /// Disable live token streaming and print each turn after completion
         #[arg(long, default_value_t = false)]
         no_stream: bool,
     },
-    /// Inspect or apply saved council meeting logs
+    /// Inspect, diff, apply, or rollback saved runs and legacy council logs
     Logs {
         #[command(subcommand)]
         action: LogCommands,
@@ -56,19 +58,31 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum LogCommands {
-    /// List saved meeting IDs (newest first)
+    /// List saved runs and legacy meetings (newest first)
     List,
-    /// Show a meeting log in Markdown (`latest` supported)
+    /// Show a run summary / meeting log in Markdown (`latest` supported)
     Show {
         #[arg(default_value = "latest")]
         id: String,
     },
-    /// Apply file edits / commands from a saved meeting (`latest` supported)
+    /// Show unified diffs and proposed commands for a run (`latest` supported)
+    Diff {
+        #[arg(default_value = "latest")]
+        id: String,
+    },
+    /// Apply file edits / commands from a saved run (`latest` supported)
     Apply {
         #[arg(default_value = "latest")]
         id: String,
         #[arg(long, default_value_t = false)]
         allow_shell: bool,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Roll back applied file edits using pre-apply snapshots (`latest` supported)
+    Rollback {
+        #[arg(default_value = "latest")]
+        id: String,
         #[arg(long, default_value_t = false)]
         force: bool,
     },
@@ -110,6 +124,7 @@ async fn main() -> Result<()> {
             task,
             allow_shell,
             council,
+            no_council,
             apply,
             no_stream,
         } => {
@@ -117,9 +132,11 @@ async fn main() -> Result<()> {
             let approval = resolve_approval_mode(cfg.agent.require_shell_approval, allow_shell);
             let registry = ToolRegistry::new(policy.clone(), approval);
             let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
+            let store = RunStore::new(&cfg.storage.db_path)?;
             let stream = !no_stream;
+            let use_council = !no_council && (council || cfg.council.enabled);
 
-            if council || cfg.council.enabled {
+            if use_council {
                 let workspace_ctx = build_workspace_context(&policy, &task);
                 let c_cfg = CouncilConfig {
                     rounds: cfg.council.rounds,
@@ -154,115 +171,143 @@ async fn main() -> Result<()> {
                     ),
                 };
 
-                let meeting_id = CouncilLogStore::new_id();
-                let created_at = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
+                let mut meta =
+                    store.create_run("council", &policy.workspace_root_display(), &task)?;
 
-                let mut log = council::run_council_with_log(
+                let final_summary = match council::run_council_streaming(
                     &client,
                     &c_cfg,
                     &workspace_ctx,
                     &task,
-                    &meeting_id,
-                    created_at,
+                    &store,
+                    &mut meta,
                 )
-                .await?;
+                .await
+                {
+                    Ok(summary) => summary,
+                    Err(err) => {
+                        let saved_dir = store.fail_run(&mut meta, &format!("{err:#}"))?;
+                        eprintln!(
+                            "\n[partial run log saved (status=failed): {}]",
+                            saved_dir.display()
+                        );
+                        return Err(err);
+                    }
+                };
 
-                log.proposals = council::apply_proposals_from_text(
-                    &registry,
-                    Some(&audit),
-                    apply,
-                    &log.final_summary,
-                )
-                .await;
+                let raw_proposals = run_store::extract_raw_proposals(&final_summary);
+                store.stage_proposals(&mut meta, &policy, raw_proposals)?;
 
-                if apply && !log.proposals.is_empty() {
+                if apply && !meta.proposals.is_empty() {
                     println!("\n------------------------------------------------------------");
                     println!("[Applied Proposals]");
                     println!("------------------------------------------------------------");
-                    for p in &log.proposals {
-                        println!(
-                            "- [{}] {} (applied={}) -> {}",
-                            p.kind, p.target, p.applied, p.result
-                        );
+                    let lines = store
+                        .apply_run_proposals(&mut meta, &policy, &registry, Some(&audit), false)
+                        .await?;
+                    for line in lines {
+                        println!("- {line}");
                     }
                 }
 
-                let store = CouncilLogStore::new(&cfg.storage.db_path)?;
-                let saved_dir = store.save(&log)?;
+                let saved_dir = store.complete_run(&mut meta, final_summary)?;
 
                 println!("\n============================================================");
-                println!("[meeting log saved: {}]", saved_dir.display());
-                if !log.proposals.is_empty() && !apply {
+                println!("[run log saved: {}]", saved_dir.display());
+                if !meta.proposals.is_empty() && !apply {
                     println!(
-                        "[{}件の未適用提案があります] 確認: `cargo run -- logs show {}` / 適用: `cargo run -- logs apply {}`",
-                        log.proposals.len(),
-                        log.id,
-                        log.id
+                        "[{}件の未適用提案があります]\n  ログ確認: `cargo run -- logs show {}`\n  差分確認: `cargo run -- logs diff {}`\n  提案適用: `cargo run -- logs apply {}`",
+                        meta.proposals.len(),
+                        meta.id,
+                        meta.id,
+                        meta.id
                     );
                 }
                 println!("============================================================");
             } else {
+                let mut meta =
+                    store.create_run("agent_loop", &policy.workspace_root_display(), &task)?;
                 let runner = AgentRunner::new(cfg, client, registry);
-                let _ = runner.run(&task, stream).await?;
+                match runner
+                    .run(&task, stream, &store, &mut meta, Some(&audit))
+                    .await
+                {
+                    Ok(final_text) => {
+                        let saved_dir = store.complete_run(&mut meta, final_text)?;
+                        println!("\n============================================================");
+                        println!("[run log saved: {}]", saved_dir.display());
+                        println!("============================================================");
+                    }
+                    Err(err) => {
+                        let saved_dir = store.fail_run(&mut meta, &format!("{err:#}"))?;
+                        eprintln!(
+                            "\n[partial run log saved (status=failed): {}]",
+                            saved_dir.display()
+                        );
+                        return Err(err);
+                    }
+                }
             }
         }
         Commands::Logs { action } => {
-            let store = CouncilLogStore::new(&cfg.storage.db_path)?;
+            let store = RunStore::new(&cfg.storage.db_path)?;
             match action {
                 LogCommands::List => {
-                    for id in store.list_ids()? {
-                        println!("{id}");
+                    let entries = store.list_entries()?;
+                    if entries.is_empty() {
+                        println!("保存されている実行ログはまだありません。");
+                    } else {
+                        for e in entries {
+                            let task_preview: String =
+                                e.task.replace('\n', " ").chars().take(48).collect();
+                            println!(
+                                "{:<20} [{:<9} | {:<10}] turns={:<2} proposals={}/{}  {}",
+                                e.id,
+                                e.status,
+                                e.mode,
+                                e.turn_count,
+                                e.proposal_applied,
+                                e.proposal_total,
+                                task_preview
+                            );
+                        }
                     }
                 }
                 LogCommands::Show { id } => {
                     println!("{}", store.load_markdown(&id)?);
+                }
+                LogCommands::Diff { id } => {
+                    let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
+                    print!("{}", store.render_diffs(&id, &policy)?);
                 }
                 LogCommands::Apply {
                     id,
                     allow_shell,
                     force,
                 } => {
-                    let mut log = store.load(&id)?;
-                    if log.proposals.iter().any(|p| p.applied) && !force {
-                        bail!(
-                            "{} には適用済みの提案があります。再適用する場合は `--force` を付けてください。",
-                            log.id
-                        );
-                    }
-
                     let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
                     let approval =
                         resolve_approval_mode(cfg.agent.require_shell_approval, allow_shell);
-                    let registry = ToolRegistry::new(policy, approval);
+                    let registry = ToolRegistry::new(policy.clone(), approval);
                     let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
 
-                    let proposals = council::apply_proposals_from_text(
-                        &registry,
-                        Some(&audit),
-                        true,
-                        &log.final_summary,
-                    )
-                    .await;
-
-                    if proposals.is_empty() {
-                        println!(
-                            "{} には適用可能な `file:` / `cmd` ブロックがありません。",
-                            log.id
-                        );
-                    } else {
-                        for p in &proposals {
-                            println!(
-                                "[{}] {} (applied={}) -> {}",
-                                p.kind, p.target, p.applied, p.result
-                            );
-                        }
-                        log.proposals = proposals;
-                        let saved_dir = store.save(&log)?;
-                        println!("[updated meeting log: {}]", saved_dir.display());
+                    let outcome = store
+                        .apply_by_id(&id, &policy, &registry, Some(&audit), force)
+                        .await?;
+                    for line in &outcome.lines {
+                        println!("{line}");
                     }
+                    println!("[updated run log: {}]", outcome.saved_dir.display());
+                }
+                LogCommands::Rollback { id, force } => {
+                    let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
+                    let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
+                    let (saved_dir, lines) =
+                        store.rollback_by_id(&id, &policy, Some(&audit), force)?;
+                    for line in &lines {
+                        println!("{line}");
+                    }
+                    println!("[updated run log: {}]", saved_dir.display());
                 }
             }
         }
@@ -334,7 +379,8 @@ fn collect_workspace_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<
         let name = entry.file_name().to_string_lossy().to_string();
         if matches!(name.as_str(), ".git" | "target" | "data")
             || (name.starts_with("project_bundle") && name.ends_with(".txt"))
-            || (name.starts_with("apply_updates") && (name.ends_with(".sh") || name.ends_with(".ps1")))
+            || ((name.starts_with("apply_updates") || name.starts_with("apply_phase"))
+                && (name.ends_with(".sh") || name.ends_with(".ps1")))
         {
             continue;
         }

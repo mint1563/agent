@@ -1,8 +1,6 @@
 use crate::ollama::client::OllamaClient;
-use crate::ollama::types::{ChatRequest, Message, ModelOptions};
-use crate::storage::audit::AuditLogger;
-use crate::storage::council_log::{ActionProposal, CouncilTurn, MeetingLog};
-use crate::tools::registry::ToolRegistry;
+use crate::ollama::types::{ChatRequest, ChatResponse, Message, ModelOptions};
+use crate::storage::run_store::{RunMeta, RunStore, TurnRecord};
 use anyhow::{Context, Result};
 use std::io::{self, Write};
 use std::path::Path;
@@ -58,49 +56,49 @@ async fn run_member_turn(
     req: &ChatRequest,
     header: &str,
     stream: bool,
-) -> Result<String> {
+) -> Result<ChatResponse> {
     println!("\n------------------------------------------------------------");
     println!("{header}");
     println!("------------------------------------------------------------");
     let _ = io::stdout().flush();
 
-    let content = if stream {
-        let resp = client
+    let resp = if stream {
+        let r = client
             .chat_stream(req, |chunk| {
                 print!("{chunk}");
                 let _ = io::stdout().flush();
             })
             .await?;
-        if !resp.message.content.ends_with('\n') {
+        if !r.message.content.ends_with('\n') {
             println!();
         }
-        resp.message.content
+        r
     } else {
-        let resp = client.chat(req).await?;
-        println!("{}", resp.message.content);
-        resp.message.content
+        let r = client.chat(req).await?;
+        println!("{}", r.message.content);
+        r
     };
 
     let _ = io::stdout().flush();
-    Ok(content)
+    Ok(resp)
 }
 
-pub async fn run_council_with_log(
+/// 合議を実行しながら 1 ターン完了ごとに `RunStore` (`turns.jsonl` / `meta.json`) へ逐次保存する
+pub async fn run_council_streaming(
     client: &OllamaClient,
     cfg: &CouncilConfig,
     workspace_context: &str,
     task: &str,
-    meeting_id: &str,
-    created_at_unix_secs: u64,
-) -> Result<MeetingLog> {
+    store: &RunStore,
+    meta: &mut RunMeta,
+) -> Result<String> {
     let mut plan = String::new();
     let mut feedback = String::new();
-    let mut turns = Vec::new();
     let mut last_round = 1;
     let total_rounds = cfg.rounds.max(1);
 
     println!("\n============================================================");
-    println!("[Council Meeting] {meeting_id}");
+    println!("[Council Run] {}", meta.id);
     println!("Task: {task}");
     println!("============================================================");
 
@@ -137,20 +135,32 @@ pub async fn run_council_with_log(
             tools: vec![],
             options: Some(cfg.options.clone()),
         };
-        let new_plan = run_member_turn(client, &plan_req, &planner_header, cfg.stream)
+        let plan_resp = run_member_turn(client, &plan_req, &planner_header, cfg.stream)
             .await
             .context("planner chat failed")?;
+        let new_plan = plan_resp.message.content;
         let plan_unchanged = !plan.is_empty() && new_plan.trim() == plan.trim();
         plan = new_plan;
-        turns.push(CouncilTurn {
-            round,
-            role: "planner".to_string(),
-            model: cfg.planner_model.clone(),
-            content: plan.clone(),
-        });
+
+        store.append_turn(
+            meta,
+            TurnRecord {
+                seq: 0,
+                round,
+                role: "planner".to_string(),
+                model: cfg.planner_model.clone(),
+                ts_unix_secs: RunStore::now_unix_secs(),
+                prompt_eval_count: plan_resp.prompt_eval_count,
+                eval_count: plan_resp.eval_count,
+                truncated_by_repetition: plan_resp.truncated_by_repetition,
+                content: plan.clone(),
+            },
+        )?;
 
         if plan_unchanged {
-            println!("\n>> [Consensus] Plan converged with no further changes; proceeding to Executor.");
+            println!(
+                "\n>> [Consensus] Plan converged with no further changes; proceeding to Executor."
+            );
             break;
         }
 
@@ -177,15 +187,25 @@ pub async fn run_council_with_log(
             tools: vec![],
             options: Some(cfg.options.clone()),
         };
-        feedback = run_member_turn(client, &rev_req, &reviewer_header, cfg.stream)
+        let rev_resp = run_member_turn(client, &rev_req, &reviewer_header, cfg.stream)
             .await
             .context("reviewer chat failed")?;
-        turns.push(CouncilTurn {
-            round,
-            role: "reviewer".to_string(),
-            model: cfg.reviewer_model.clone(),
-            content: feedback.clone(),
-        });
+        feedback = rev_resp.message.content;
+
+        store.append_turn(
+            meta,
+            TurnRecord {
+                seq: 0,
+                round,
+                role: "reviewer".to_string(),
+                model: cfg.reviewer_model.clone(),
+                ts_unix_secs: RunStore::now_unix_secs(),
+                prompt_eval_count: rev_resp.prompt_eval_count,
+                eval_count: rev_resp.eval_count,
+                truncated_by_repetition: rev_resp.truncated_by_repetition,
+                content: feedback.clone(),
+            },
+        )?;
 
         if is_approved(&feedback) {
             println!("\n>> [Consensus] Reviewer approved the plan at Round {round}.");
@@ -218,214 +238,25 @@ pub async fn run_council_with_log(
         tools: vec![],
         options: Some(cfg.options.clone()),
     };
-    let final_summary = run_member_turn(client, &exec_req, &executor_header, cfg.stream)
+    let exec_resp = run_member_turn(client, &exec_req, &executor_header, cfg.stream)
         .await
         .context("executor chat failed")?;
+    let final_summary = exec_resp.message.content;
 
-    turns.push(CouncilTurn {
-        round: last_round,
-        role: "executor".to_string(),
-        model: cfg.executor_model.clone(),
-        content: final_summary.clone(),
-    });
+    store.append_turn(
+        meta,
+        TurnRecord {
+            seq: 0,
+            round: last_round,
+            role: "executor".to_string(),
+            model: cfg.executor_model.clone(),
+            ts_unix_secs: RunStore::now_unix_secs(),
+            prompt_eval_count: exec_resp.prompt_eval_count,
+            eval_count: exec_resp.eval_count,
+            truncated_by_repetition: exec_resp.truncated_by_repetition,
+            content: final_summary.clone(),
+        },
+    )?;
 
-    Ok(MeetingLog {
-        id: meeting_id.to_string(),
-        created_at_unix_secs,
-        task: task.to_string(),
-        turns,
-        proposals: Vec::new(),
-        final_summary,
-    })
-}
-
-fn parse_fence_open<'a>(trimmed: &'a str, tag: &str) -> Option<(usize, &'a str)> {
-    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
-    if ticks < 3 {
-        return None;
-    }
-    let rest = &trimmed[ticks..];
-    rest.strip_prefix(tag).map(|after| (ticks, after))
-}
-
-fn read_fenced_block<'a, I>(lines: &mut I, fence_ticks: usize) -> (String, bool)
-where
-    I: Iterator<Item = &'a str>,
-{
-    let closing_fence = "`".repeat(fence_ticks);
-    let mut body = String::new();
-    let mut nested_triple = false;
-    let mut closed = false;
-
-    for l in lines {
-        let t = l.trim();
-        if fence_ticks == 3 {
-            if !nested_triple {
-                if t == "```" {
-                    closed = true;
-                    break;
-                } else if t.starts_with("```") && t.len() > 3 {
-                    nested_triple = true;
-                }
-            } else if t == "```" {
-                nested_triple = false;
-            }
-        } else if t == closing_fence {
-            closed = true;
-            break;
-        }
-        body.push_str(l);
-        body.push('\n');
-    }
-
-    (body, closed)
-}
-
-pub async fn apply_proposals_from_text(
-    registry: &ToolRegistry,
-    audit: Option<&AuditLogger>,
-    apply: bool,
-    text: &str,
-) -> Vec<ActionProposal> {
-    let mut proposals = Vec::new();
-    let mut lines = text.lines();
-    let mut step_idx = 0usize;
-
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if let Some((ticks, raw_path)) = parse_fence_open(trimmed, "file:") {
-            let path = raw_path
-                .trim_end_matches('`')
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'');
-            let (body, closed) = read_fenced_block(&mut lines, ticks);
-            if path.is_empty() {
-                continue;
-            }
-            if !closed {
-                proposals.push(ActionProposal {
-                    kind: "write_file".to_string(),
-                    target: path.to_string(),
-                    payload: format!("{} bytes (unclosed)", body.len()),
-                    applied: false,
-                    result: "ERROR: 提案コードブロックが閉じられていないため適用をスキップしました"
-                        .to_string(),
-                });
-                continue;
-            }
-
-            if !apply {
-                proposals.push(ActionProposal {
-                    kind: "write_file".to_string(),
-                    target: path.to_string(),
-                    payload: format!("{} bytes", body.len()),
-                    applied: false,
-                    result: "pending (check with `logs show` and run `logs apply`)".to_string(),
-                });
-                continue;
-            }
-
-            step_idx += 1;
-            let res = registry
-                .dispatch(
-                    "write_file",
-                    serde_json::json!({ "path": path, "content": body }),
-                )
-                .await;
-            match res {
-                Ok(out) => {
-                    if let Some(logger) = audit {
-                        let _ = logger.record(step_idx, "write_file", true, &out);
-                    }
-                    proposals.push(ActionProposal {
-                        kind: "write_file".to_string(),
-                        target: path.to_string(),
-                        payload: format!("{} bytes", body.len()),
-                        applied: true,
-                        result: out,
-                    });
-                }
-                Err(e) => {
-                    let msg = format!("ERROR: {e}");
-                    if let Some(logger) = audit {
-                        let _ = logger.record(step_idx, "write_file", false, &msg);
-                    }
-                    proposals.push(ActionProposal {
-                        kind: "write_file".to_string(),
-                        target: path.to_string(),
-                        payload: format!("{} bytes", body.len()),
-                        applied: false,
-                        result: msg,
-                    });
-                }
-            }
-        } else if let Some((ticks, after_cmd)) = parse_fence_open(trimmed, "cmd") {
-            if !after_cmd.trim().is_empty() {
-                continue;
-            }
-            let (raw_cmd, closed) = read_fenced_block(&mut lines, ticks);
-            let cmd = raw_cmd.trim().to_string();
-            if cmd.is_empty() {
-                continue;
-            }
-            if !closed {
-                proposals.push(ActionProposal {
-                    kind: "run_shell".to_string(),
-                    target: cmd.clone(),
-                    payload: cmd,
-                    applied: false,
-                    result: "ERROR: コマンドブロックが閉じられていないため実行をスキップしました"
-                        .to_string(),
-                });
-                continue;
-            }
-
-            if !apply {
-                proposals.push(ActionProposal {
-                    kind: "run_shell".to_string(),
-                    target: cmd.clone(),
-                    payload: cmd,
-                    applied: false,
-                    result: "pending (check with `logs show` and run `logs apply --allow-shell`)"
-                        .to_string(),
-                });
-                continue;
-            }
-
-            step_idx += 1;
-            let res = registry
-                .dispatch("run_shell", serde_json::json!({ "command": cmd }))
-                .await;
-            match res {
-                Ok(out) => {
-                    if let Some(logger) = audit {
-                        let _ = logger.record(step_idx, "run_shell", true, &out);
-                    }
-                    proposals.push(ActionProposal {
-                        kind: "run_shell".to_string(),
-                        target: cmd,
-                        payload: out.lines().next().unwrap_or("").to_string(),
-                        applied: true,
-                        result: out,
-                    });
-                }
-                Err(e) => {
-                    let msg = format!("ERROR: {e}");
-                    if let Some(logger) = audit {
-                        let _ = logger.record(step_idx, "run_shell", false, &msg);
-                    }
-                    proposals.push(ActionProposal {
-                        kind: "run_shell".to_string(),
-                        target: cmd,
-                        payload: String::new(),
-                        applied: false,
-                        result: msg,
-                    });
-                }
-            }
-        }
-    }
-
-    proposals
+    Ok(final_summary)
 }

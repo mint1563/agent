@@ -70,4 +70,6 @@ pub struct ChatResponse {
     pub prompt_eval_count: Option<u64>,
     #[serde(default)]
     pub eval_count: Option<u64>,
+    #[serde(default)]
+    pub truncated_by_repetition: bool,
 }

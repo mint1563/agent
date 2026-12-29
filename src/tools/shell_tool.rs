@@ -42,7 +42,7 @@ pub async fn exec_run_shell(
     }
 
     policy.check_command(cmd)?;
-    let cwd = policy.workspace_root().display().to_string();
+    let cwd = policy.workspace_root_display();
     confirm_shell_execution(approval_mode, cmd, &cwd)?;
 
     let timeout = Duration::from_secs(parsed.timeout_secs.clamp(1, 300));

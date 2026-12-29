@@ -3,6 +3,8 @@ use super::prompt::default_system_prompt;
 use crate::config::AppConfig;
 use crate::ollama::client::OllamaClient;
 use crate::ollama::types::{ChatRequest, Message};
+use crate::storage::audit::AuditLogger;
+use crate::storage::run_store::{RunMeta, RunStore, TurnRecord};
 use crate::tools::registry::ToolRegistry;
 use anyhow::Result;
 use std::io::{self, Write};
@@ -23,7 +25,14 @@ impl AgentRunner {
         }
     }
 
-    pub async fn run(&self, task: &str, stream: bool) -> Result<String> {
+    pub async fn run(
+        &self,
+        task: &str,
+        stream: bool,
+        store: &RunStore,
+        meta: &mut RunMeta,
+        audit: Option<&AuditLogger>,
+    ) -> Result<String> {
         let workspace_str = self.config.agent.workspace_dir.display().to_string();
         let mut memory = ConversationMemory::new(
             default_system_prompt(&workspace_str),
@@ -37,7 +46,10 @@ impl AgentRunner {
         });
 
         println!("\n============================================================");
-        println!("[Agent Run] model={}", self.config.ollama.model);
+        println!(
+            "[Agent Run] {} (model={})",
+            meta.id, self.config.ollama.model
+        );
         println!("Task: {task}");
         println!("============================================================");
 
@@ -83,8 +95,36 @@ impl AgentRunner {
                 r
             };
 
+            let prompt_eval_count = resp.prompt_eval_count;
+            let eval_count = resp.eval_count;
+            let truncated = resp.truncated_by_repetition;
             let msg = resp.message;
             let tool_calls = msg.tool_calls.clone().unwrap_or_default();
+
+            let turn_content = if !msg.content.is_empty() {
+                msg.content.clone()
+            } else if !tool_calls.is_empty() {
+                let names: Vec<&str> = tool_calls.iter().map(|c| c.function.name.as_str()).collect();
+                format!("[tool_calls: {}]", names.join(", "))
+            } else {
+                String::new()
+            };
+
+            store.append_turn(
+                meta,
+                TurnRecord {
+                    seq: 0,
+                    round: step,
+                    role: "assistant".to_string(),
+                    model: self.config.ollama.model.clone(),
+                    ts_unix_secs: RunStore::now_unix_secs(),
+                    prompt_eval_count,
+                    eval_count,
+                    truncated_by_repetition: truncated,
+                    content: turn_content,
+                },
+            )?;
+
             memory.push(msg.clone());
 
             if tool_calls.is_empty() {
@@ -97,9 +137,12 @@ impl AgentRunner {
                 debug!(step, tool = %name, "executing tool");
                 println!("\n[Step {step} | Tool Call] {name}({})", call.function.arguments);
 
-                let tool_output = if last_tool_signature.as_deref() == Some(sig.as_str()) {
+                let (tool_output, ok) = if last_tool_signature.as_deref() == Some(sig.as_str()) {
                     warn!(tool = %name, "duplicate consecutive tool call suppressed");
-                    "直前のステップと同一の引数で既に実行済みです。既存の結果を使って次の手順に進むか、最終回答を日本語でまとめてください。".to_string()
+                    (
+                        "直前のステップと同一の引数で既に実行済みです。既存の結果を使って次の手順に進むか、最終回答を日本語でまとめてください。".to_string(),
+                        true,
+                    )
                 } else {
                     last_tool_signature = Some(sig);
                     match self
@@ -107,13 +150,17 @@ impl AgentRunner {
                         .dispatch(name, call.function.arguments.clone())
                         .await
                     {
-                        Ok(out) => out,
+                        Ok(out) => (out, true),
                         Err(err) => {
                             warn!(tool = %name, error = %err, "tool execution failed");
-                            format!("ERROR: {err}")
+                            (format!("ERROR: {err}"), false)
                         }
                     }
                 };
+
+                if let Some(logger) = audit {
+                    let _ = logger.record(step, name, ok, &tool_output);
+                }
 
                 let preview: Vec<&str> = tool_output.lines().take(15).collect();
                 println!("[Step {step} | Tool Output]\n{}", preview.join("\n"));
@@ -121,6 +168,21 @@ impl AgentRunner {
                 if total_lines > 15 {
                     println!("... ({total_lines} lines total)");
                 }
+
+                store.append_turn(
+                    meta,
+                    TurnRecord {
+                        seq: 0,
+                        round: step,
+                        role: "tool".to_string(),
+                        model: name.clone(),
+                        ts_unix_secs: RunStore::now_unix_secs(),
+                        prompt_eval_count: None,
+                        eval_count: None,
+                        truncated_by_repetition: false,
+                        content: tool_output.clone(),
+                    },
+                )?;
 
                 memory.push(Message {
                     role: "tool".to_string(),

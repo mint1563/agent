@@ -90,6 +90,10 @@ pub fn exec_read_file(policy: &PolicyEngine, args: Value) -> Result<String> {
 pub fn exec_write_file(policy: &PolicyEngine, args: Value) -> Result<String> {
     let parsed: WriteArgs = serde_json::from_value(args).context("invalid write_file arguments")?;
     let path = policy.resolve_writable_path(&parsed.path)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
     std::fs::write(&path, parsed.content.as_bytes())
         .with_context(|| format!("failed to write {}", path.display()))?;
     Ok(format!(

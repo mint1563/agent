@@ -32,6 +32,7 @@ pub struct MeetingLog {
     pub final_summary: String,
 }
 
+/// 旧 `./data/meetings/meeting-*` 形式との後方互換用ストア
 pub struct CouncilLogStore {
     root_dir: PathBuf,
 }
@@ -43,11 +44,10 @@ impl CouncilLogStore {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("./data"));
         let root_dir = base_dir.join("meetings");
-        fs::create_dir_all(&root_dir)
-            .with_context(|| format!("failed to create meetings dir: {}", root_dir.display()))?;
         Ok(Self { root_dir })
     }
 
+    #[allow(dead_code)]
     pub fn new_id() -> String {
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -56,9 +56,14 @@ impl CouncilLogStore {
         format!("meeting-{secs}")
     }
 
+    pub fn exists(&self, id: &str) -> bool {
+        self.root_dir.join(id).is_dir()
+    }
+
     pub fn save(&self, log: &MeetingLog) -> Result<PathBuf> {
         let dir = self.root_dir.join(&log.id);
-        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create legacy meeting dir: {}", dir.display()))?;
 
         let json_path = dir.join("log.json");
         fs::write(&json_path, serde_json::to_string_pretty(log)?)?;
@@ -70,6 +75,9 @@ impl CouncilLogStore {
     }
 
     pub fn list_ids(&self) -> Result<Vec<String>> {
+        if !self.root_dir.exists() {
+            return Ok(Vec::new());
+        }
         let mut ids = Vec::new();
         for entry in fs::read_dir(&self.root_dir)? {
             let entry = entry?;
@@ -82,27 +90,14 @@ impl CouncilLogStore {
         Ok(ids)
     }
 
-    pub fn resolve_id(&self, id_or_latest: &str) -> Result<String> {
-        if id_or_latest == "latest" {
-            self.list_ids()?
-                .into_iter()
-                .next()
-                .context("no meeting logs found yet")
-        } else {
-            Ok(id_or_latest.to_string())
-        }
-    }
-
-    pub fn load(&self, id_or_latest: &str) -> Result<MeetingLog> {
-        let id = self.resolve_id(id_or_latest)?;
-        let json_path = self.root_dir.join(&id).join("log.json");
+    pub fn load(&self, id: &str) -> Result<MeetingLog> {
+        let json_path = self.root_dir.join(id).join("log.json");
         let raw = fs::read_to_string(&json_path)
             .with_context(|| format!("meeting log json not found: {}", json_path.display()))?;
         serde_json::from_str(&raw).context("failed to parse meeting log.json")
     }
 
-    pub fn load_markdown(&self, id_or_latest: &str) -> Result<String> {
-        let id = self.resolve_id(id_or_latest)?;
+    pub fn load_markdown(&self, id: &str) -> Result<String> {
         let md_path = self.root_dir.join(id).join("meeting.md");
         fs::read_to_string(&md_path)
             .with_context(|| format!("meeting log not found: {}", md_path.display()))
