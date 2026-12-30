@@ -5,8 +5,8 @@ timeout_secs = 604800
 stream_idle_timeout_secs = 604800
 temperature = 0.2
 num_ctx = 8192
-num_predict = 1536
-repeat_penalty = 1.18
+num_predict = 4096
+repeat_penalty = 1.10
 repeat_last_n = 256
 top_p = 0.9
 
@@ -15,6 +15,11 @@ max_steps = 12
 workspace_dir = "."
 require_shell_approval = true
 max_context_messages = 32
+# Phase 4: 自動適用・スマート承認・自己修復設定
+auto_apply = true
+approval_policy = "auto_safe"
+shell_timeout_secs = 300
+auto_fix_retries = 2
 
 [guardrails]
 denied_commands = [
@@ -28,6 +33,28 @@ denied_commands = [
     "format ",
 ]
 mask_env_patterns = ["API_KEY", "SECRET", "TOKEN", "PASSWORD"]
+# 人の承認なしで自動実行を許可するコマンド（ワークスペース内かつ危険な演算子を含まない場合のみ）
+allowed_commands = [
+    "cargo check",
+    "cargo test",
+    "cargo build",
+    "cargo run",
+    "cargo clippy",
+    "cargo fmt",
+    "cargo bench",
+    "cargo doc",
+    "cargo --version",
+    "rustc --version",
+    "git status",
+    "git diff",
+    "git log",
+    "git branch",
+]
+# 書き込みを常にブロックするパス
+denied_paths = [".git", ".env", "data"]
+# 上書き前に [y/N] の承認を要求するパス（protect_agent_core = true の場合はエージェント自身の src/ 等も自動保護）
+protected_paths = ["config.toml", "config.toml.example"]
+protect_agent_core = true
 
 [storage]
 db_path = "./data/agent.sqlite"

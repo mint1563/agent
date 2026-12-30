@@ -1,4 +1,4 @@
-use crate::guardrails::approval::{confirm_shell_execution, ApprovalMode};
+use crate::guardrails::approval::{confirm_shell_decision, ApprovalMode};
 use crate::guardrails::policy::PolicyEngine;
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -11,12 +11,8 @@ const MAX_OUTPUT_BYTES: usize = 32 * 1024;
 #[derive(Deserialize)]
 struct ShellArgs {
     command: String,
-    #[serde(default = "default_timeout")]
-    timeout_secs: u64,
-}
-
-fn default_timeout() -> u64 {
-    30
+    #[serde(default)]
+    timeout_secs: Option<u64>,
 }
 
 pub fn run_shell_schema() -> Value {
@@ -24,7 +20,7 @@ pub fn run_shell_schema() -> Value {
         "type": "object",
         "properties": {
             "command": { "type": "string", "description": "Shell command to run inside the workspace" },
-            "timeout_secs": { "type": "integer", "description": "Timeout in seconds (1..=300)", "default": 30 }
+            "timeout_secs": { "type": "integer", "description": "Timeout in seconds (1..=3600)", "default": 300 }
         },
         "required": ["command"]
     })
@@ -33,6 +29,7 @@ pub fn run_shell_schema() -> Value {
 pub async fn exec_run_shell(
     policy: &PolicyEngine,
     approval_mode: ApprovalMode,
+    default_timeout_secs: u64,
     args: Value,
 ) -> Result<String> {
     let parsed: ShellArgs = serde_json::from_value(args).context("invalid run_shell arguments")?;
@@ -41,11 +38,12 @@ pub async fn exec_run_shell(
         anyhow::bail!("command must not be empty");
     }
 
-    policy.check_command(cmd)?;
+    let decision = policy.evaluate_command(cmd);
     let cwd = policy.workspace_root_display();
-    confirm_shell_execution(approval_mode, cmd, &cwd)?;
+    confirm_shell_decision(approval_mode, cmd, &cwd, &decision)?;
 
-    let timeout = Duration::from_secs(parsed.timeout_secs.clamp(1, 300));
+    let raw_timeout = parsed.timeout_secs.unwrap_or(default_timeout_secs);
+    let timeout = Duration::from_secs(raw_timeout.clamp(1, 3600));
 
     let mut command = if cfg!(target_os = "windows") {
         let mut c = Command::new("cmd");

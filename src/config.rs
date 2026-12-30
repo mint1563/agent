@@ -51,17 +51,55 @@ impl OllamaConfig {
 pub struct AgentConfig {
     pub max_steps: usize,
     pub workspace_dir: PathBuf,
+    #[serde(default = "default_true")]
     pub require_shell_approval: bool,
     #[serde(default = "default_max_context_messages")]
     pub max_context_messages: usize,
+    /// 合議完了後に安全なファイル編集と許可リスト内コマンドを自動で適用・実行するか
+    #[serde(default = "default_true")]
+    pub auto_apply: bool,
+    /// 承認ポリシー: "auto_safe" | "non_interactive" | "prompt" | "deny" | "allow_all"
+    #[serde(default = "default_approval_policy")]
+    pub approval_policy: String,
+    /// `run_shell` の既定タイムアウト秒数（`cargo build` 等を考慮して既定 300 秒）
+    #[serde(default = "default_shell_timeout_secs")]
+    pub shell_timeout_secs: u64,
+    /// 自動実行したコマンドが非ゼロ終了（ビルドエラー等）した場合の自動自己修復リトライ回数
+    #[serde(default = "default_auto_fix_retries")]
+    pub auto_fix_retries: usize,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct GuardrailsConfig {
     #[serde(default)]
     pub denied_commands: Vec<String>,
+    /// 人の承認なしで自動実行を許可する安全なコマンドプレフィックス一覧
+    #[serde(default = "default_allowed_commands")]
+    pub allowed_commands: Vec<String>,
+    /// 書き込みを常に禁止するワークスペース相対パス（`.git`, `.env`, `data` 等）
+    #[serde(default = "default_denied_paths")]
+    pub denied_paths: Vec<String>,
+    /// 上書き前に人の `[y/N]` 承認を要求するワークスペース相対パス
+    #[serde(default = "default_protected_paths")]
+    pub protected_paths: Vec<String>,
+    /// エージェント自身のコアコード（`src/`, `Cargo.toml`, `prompts/` 等）の上書き時に承認を要求するか
+    #[serde(default = "default_true")]
+    pub protect_agent_core: bool,
     #[serde(default)]
     pub mask_env_patterns: Vec<String>,
+}
+
+impl Default for GuardrailsConfig {
+    fn default() -> Self {
+        Self {
+            denied_commands: Vec::new(),
+            allowed_commands: default_allowed_commands(),
+            denied_paths: default_denied_paths(),
+            protected_paths: default_protected_paths(),
+            protect_agent_core: true,
+            mask_env_patterns: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,7 +114,7 @@ pub struct StorageConfig {
     pub keep_backups: usize,
     #[serde(default = "default_max_backup_age_days")]
     pub max_backup_age_days: u64,
-    #[serde(default = "default_protect_unapplied_runs")]
+    #[serde(default = "default_true")]
     pub protect_unapplied_runs: bool,
     #[serde(default)]
     pub auto_prune: bool,
@@ -102,6 +140,51 @@ pub struct CouncilFileConfig {
     pub executor_prompt_path: PathBuf,
 }
 
+fn default_true() -> bool {
+    true
+}
+fn default_approval_policy() -> String {
+    "auto_safe".to_string()
+}
+fn default_shell_timeout_secs() -> u64 {
+    300
+}
+fn default_auto_fix_retries() -> usize {
+    2
+}
+fn default_allowed_commands() -> Vec<String> {
+    [
+        "cargo check",
+        "cargo test",
+        "cargo build",
+        "cargo run",
+        "cargo clippy",
+        "cargo fmt",
+        "cargo bench",
+        "cargo doc",
+        "cargo --version",
+        "rustc --version",
+        "git status",
+        "git diff",
+        "git log",
+        "git branch",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+fn default_denied_paths() -> Vec<String> {
+    [".git", ".env", "data"]
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
+fn default_protected_paths() -> Vec<String> {
+    ["config.toml", "config.toml.example"]
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
 fn default_stream_idle_timeout_secs() -> u64 {
     604_800
 }
@@ -109,10 +192,10 @@ fn default_num_ctx() -> u32 {
     8192
 }
 fn default_num_predict() -> i32 {
-    1536
+    4096
 }
 fn default_repeat_penalty() -> f32 {
-    1.18
+    1.10
 }
 fn default_repeat_last_n() -> i32 {
     256
@@ -146,9 +229,6 @@ fn default_keep_backups() -> usize {
 }
 fn default_max_backup_age_days() -> u64 {
     30
-}
-fn default_protect_unapplied_runs() -> bool {
-    true
 }
 
 impl AppConfig {
@@ -187,6 +267,18 @@ impl AppConfig {
             "ollama.repeat_penalty must be >= 1.0"
         );
         ensure!(self.agent.max_steps > 0, "agent.max_steps must be > 0");
+        ensure!(
+            self.agent.shell_timeout_secs > 0,
+            "agent.shell_timeout_secs must be > 0"
+        );
+        let pol = self.agent.approval_policy.trim().to_ascii_lowercase();
+        ensure!(
+            matches!(
+                pol.as_str(),
+                "auto_safe" | "non_interactive" | "prompt" | "deny" | "allow_all"
+            ),
+            "agent.approval_policy must be one of: auto_safe, non_interactive, prompt, deny, allow_all"
+        );
         Ok(())
     }
 }

@@ -17,7 +17,7 @@ use ollama::client::OllamaClient;
 use std::path::{Path, PathBuf};
 use storage::audit::AuditLogger;
 use storage::retention::{self, PruneOptions};
-use storage::run_store::{self, RunListEntry, RunStore};
+use storage::run_store::{self, ProposalRecord, RunListEntry, RunStore};
 use tools::registry::ToolRegistry;
 use tracing_subscriber::EnvFilter;
 
@@ -42,15 +42,32 @@ enum Commands {
         /// Resume an interrupted/failed run (`latest` or a specific `run-...` ID), or continue from a completed run
         #[arg(long)]
         resume: Option<String>,
+        /// Explicitly allow shell commands according to policy (kept for backward compatibility)
         #[arg(long, default_value_t = false)]
         allow_shell: bool,
+        /// Block all shell command executions for this run
+        #[arg(long, default_value_t = false)]
+        deny_shell: bool,
+        /// Prompt [y/N] before every shell command even if listed in allowed_commands
+        #[arg(long, default_value_t = false)]
+        prompt_all: bool,
+        /// Unattended mode: auto-run safe workspace edits & allowed_commands, auto-deny anything requiring [y/N]
+        #[arg(long, default_value_t = false)]
+        non_interactive: bool,
         #[arg(long, default_value_t = false)]
         council: bool,
         /// Run in single-agent tool-calling loop mode even if council.enabled = true
         #[arg(long, default_value_t = false)]
         no_council: bool,
+        /// Force applying proposals even if agent.auto_apply = false
         #[arg(long, default_value_t = false)]
         apply: bool,
+        /// Stage proposals and unified diffs only without applying them (overrides agent.auto_apply = true)
+        #[arg(long, visible_alias = "no-apply", default_value_t = false)]
+        dry_run: bool,
+        /// Disable automatic self-fix retries when an applied command exits with non-zero code
+        #[arg(long, default_value_t = false)]
+        no_auto_fix: bool,
         /// Disable live token streaming and print each turn after completion
         #[arg(long, default_value_t = false)]
         no_stream: bool,
@@ -65,7 +82,15 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         allow_shell: bool,
         #[arg(long, default_value_t = false)]
+        deny_shell: bool,
+        #[arg(long, default_value_t = false)]
+        non_interactive: bool,
+        #[arg(long, default_value_t = false)]
         apply: bool,
+        #[arg(long, visible_alias = "no-apply", default_value_t = false)]
+        dry_run: bool,
+        #[arg(long, default_value_t = false)]
+        no_auto_fix: bool,
         #[arg(long, default_value_t = false)]
         no_stream: bool,
     },
@@ -111,6 +136,12 @@ enum LogCommands {
         #[arg(long, default_value_t = false)]
         allow_shell: bool,
         #[arg(long, default_value_t = false)]
+        deny_shell: bool,
+        #[arg(long, default_value_t = false)]
+        prompt_all: bool,
+        #[arg(long, default_value_t = false)]
+        non_interactive: bool,
+        #[arg(long, default_value_t = false)]
         force: bool,
     },
     /// Roll back applied file edits using pre-apply snapshots (`latest` supported)
@@ -152,20 +183,68 @@ enum LogCommands {
 struct RunInvocation {
     task: Option<String>,
     resume_target: Option<String>,
-    allow_shell: bool,
+    approval_mode: ApprovalMode,
     council: bool,
     no_council: bool,
-    apply: bool,
+    should_apply: bool,
+    auto_fix_retries: usize,
     no_stream: bool,
 }
 
-fn resolve_approval_mode(require_shell_approval: bool, allow_shell: bool) -> ApprovalMode {
-    match (require_shell_approval, allow_shell) {
-        (true, false) => ApprovalMode::Deny,
-        (true, true) => ApprovalMode::Prompt,
-        (false, false) => ApprovalMode::Prompt,
-        (false, true) => ApprovalMode::Allow,
+fn resolve_approval_mode(
+    cfg: &AppConfig,
+    allow_shell: bool,
+    deny_shell: bool,
+    prompt_all: bool,
+    non_interactive: bool,
+) -> ApprovalMode {
+    if deny_shell {
+        return ApprovalMode::DenyShell;
     }
+    if non_interactive {
+        return ApprovalMode::AutoSafeNonInteractive;
+    }
+    if prompt_all {
+        return ApprovalMode::PromptAll;
+    }
+
+    match cfg.agent.approval_policy.trim().to_ascii_lowercase().as_str() {
+        "auto_safe" => ApprovalMode::AutoSafe,
+        "non_interactive" => ApprovalMode::AutoSafeNonInteractive,
+        "prompt" => ApprovalMode::PromptAll,
+        "deny" => {
+            if allow_shell {
+                ApprovalMode::AutoSafe
+            } else {
+                ApprovalMode::DenyShell
+            }
+        }
+        "allow_all" => {
+            if cfg.agent.require_shell_approval && !allow_shell {
+                ApprovalMode::AutoSafe
+            } else {
+                ApprovalMode::AllowAll
+            }
+        }
+        _ => ApprovalMode::AutoSafe,
+    }
+}
+
+fn resolve_agent_home(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
+}
+
+fn build_policy_engine(cfg: &AppConfig, config_path: &Path) -> Result<PolicyEngine> {
+    let agent_home = resolve_agent_home(config_path);
+    PolicyEngine::with_agent_home(
+        &cfg.agent.workspace_dir,
+        Some(agent_home.as_path()),
+        &cfg.guardrails,
+    )
 }
 
 #[tokio::main]
@@ -195,21 +274,42 @@ async fn main() -> Result<()> {
             task,
             resume,
             allow_shell,
+            deny_shell,
+            prompt_all,
+            non_interactive,
             council,
             no_council,
             apply,
+            dry_run,
+            no_auto_fix,
             no_stream,
         } => {
+            let approval_mode = resolve_approval_mode(
+                &cfg,
+                allow_shell,
+                deny_shell,
+                prompt_all,
+                non_interactive,
+            );
+            let should_apply = !dry_run && (apply || cfg.agent.auto_apply);
+            let auto_fix_retries = if no_auto_fix || !should_apply {
+                0
+            } else {
+                cfg.agent.auto_fix_retries.min(5)
+            };
+
             execute_run_or_resume(
                 &cfg,
+                &cli.config,
                 &client,
                 RunInvocation {
                     task,
                     resume_target: resume,
-                    allow_shell,
+                    approval_mode,
                     council,
                     no_council,
-                    apply,
+                    should_apply,
+                    auto_fix_retries,
                     no_stream,
                 },
             )
@@ -220,19 +320,34 @@ async fn main() -> Result<()> {
             id,
             note,
             allow_shell,
+            deny_shell,
+            non_interactive,
             apply,
+            dry_run,
+            no_auto_fix,
             no_stream,
         } => {
+            let approval_mode =
+                resolve_approval_mode(&cfg, allow_shell, deny_shell, false, non_interactive);
+            let should_apply = !dry_run && (apply || cfg.agent.auto_apply);
+            let auto_fix_retries = if no_auto_fix || !should_apply {
+                0
+            } else {
+                cfg.agent.auto_fix_retries.min(5)
+            };
+
             execute_run_or_resume(
                 &cfg,
+                &cli.config,
                 &client,
                 RunInvocation {
                     task: note,
                     resume_target: Some(id),
-                    allow_shell,
+                    approval_mode,
                     council: false,
                     no_council: false,
-                    apply,
+                    should_apply,
+                    auto_fix_retries,
                     no_stream,
                 },
             )
@@ -250,7 +365,6 @@ async fn main() -> Result<()> {
                 include_legacy,
                 no_vacuum,
             } => {
-                // SQLite 同期を先に済ませて接続を閉じておく（Windows での VACUUM ロック回避）
                 {
                     let _ = RunStore::new(&cfg.storage.db_path)?;
                 }
@@ -340,18 +454,30 @@ async fn main() -> Result<()> {
                         println!("{}", store.load_markdown(&id)?);
                     }
                     LogCommands::Diff { id } => {
-                        let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
+                        let policy = build_policy_engine(&cfg, &cli.config)?;
                         print!("{}", store.render_diffs(&id, &policy)?);
                     }
                     LogCommands::Apply {
                         id,
                         allow_shell,
+                        deny_shell,
+                        prompt_all,
+                        non_interactive,
                         force,
                     } => {
-                        let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
-                        let approval =
-                            resolve_approval_mode(cfg.agent.require_shell_approval, allow_shell);
-                        let registry = ToolRegistry::new(policy.clone(), approval);
+                        let policy = build_policy_engine(&cfg, &cli.config)?;
+                        let approval = resolve_approval_mode(
+                            &cfg,
+                            allow_shell,
+                            deny_shell,
+                            prompt_all,
+                            non_interactive,
+                        );
+                        let registry = ToolRegistry::with_shell_timeout(
+                            policy.clone(),
+                            approval,
+                            cfg.agent.shell_timeout_secs,
+                        );
                         let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
 
                         let outcome = store
@@ -363,7 +489,7 @@ async fn main() -> Result<()> {
                         println!("[updated run log: {}]", outcome.saved_dir.display());
                     }
                     LogCommands::Rollback { id, force } => {
-                        let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
+                        let policy = build_policy_engine(&cfg, &cli.config)?;
                         let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
                         let (saved_dir, lines) =
                             store.rollback_by_id(&id, &policy, Some(&audit), force)?;
@@ -427,12 +553,16 @@ fn print_run_entries(entries: &[RunListEntry]) {
 
 async fn execute_run_or_resume(
     cfg: &AppConfig,
+    config_path: &Path,
     client: &OllamaClient,
     inv: RunInvocation,
 ) -> Result<()> {
-    let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
-    let approval = resolve_approval_mode(cfg.agent.require_shell_approval, inv.allow_shell);
-    let registry = ToolRegistry::new(policy.clone(), approval);
+    let policy = build_policy_engine(cfg, config_path)?;
+    let registry = ToolRegistry::with_shell_timeout(
+        policy.clone(),
+        inv.approval_mode,
+        cfg.agent.shell_timeout_secs,
+    );
     let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
     let store = RunStore::new(&cfg.storage.db_path)?;
     let stream = !inv.no_stream;
@@ -488,7 +618,8 @@ async fn execute_run_or_resume(
                 &store,
                 &mut child_meta,
                 use_council,
-                inv.apply,
+                inv.should_apply,
+                inv.auto_fix_retries,
                 stream,
                 false,
                 None,
@@ -509,7 +640,8 @@ async fn execute_run_or_resume(
             &store,
             &mut target_meta,
             use_council,
-            inv.apply,
+            inv.should_apply,
+            inv.auto_fix_retries,
             stream,
             true,
             extra_note,
@@ -536,7 +668,8 @@ async fn execute_run_or_resume(
         &store,
         &mut meta,
         use_council,
-        inv.apply,
+        inv.should_apply,
+        inv.auto_fix_retries,
         stream,
         false,
         None,
@@ -555,78 +688,108 @@ async fn run_with_meta(
     meta: &mut run_store::RunMeta,
     use_council: bool,
     apply: bool,
+    auto_fix_retries: usize,
     stream: bool,
     in_place_resume: bool,
     extra_note: Option<&str>,
 ) -> Result<()> {
-    let task = meta.task.clone();
-
     if use_council {
-        let workspace_ctx = build_workspace_context(policy, &task);
-        let c_cfg = build_council_config(cfg, stream);
-        let resume_cp = if in_place_resume {
-            Some(store.load_or_reconstruct_council_checkpoint(
-                meta,
-                &workspace_ctx,
-                c_cfg.rounds,
-            )?)
-        } else {
-            None
-        };
+        let original_user_task = meta.task.clone();
+        let root_task_id = meta.task_id.clone();
 
-        let final_summary = match council::run_council_streaming(
+        execute_single_council_attempt(
+            cfg,
             client,
-            &c_cfg,
-            &workspace_ctx,
-            &task,
+            policy,
+            &registry,
+            audit,
             store,
             meta,
-            resume_cp,
+            apply,
+            stream,
+            in_place_resume,
         )
-        .await
-        {
-            Ok(summary) => summary,
-            Err(err) => {
-                let saved_dir = store.fail_run(meta, &format!("{err:#}"))?;
-                eprintln!(
-                    "\n[partial run log & checkpoint saved (status=failed): {}]\n  再開コマンド: `cargo run -- resume {}`",
-                    saved_dir.display(),
-                    meta.id
-                );
-                return Err(err);
-            }
-        };
+        .await?;
 
-        let raw_proposals = run_store::extract_raw_proposals(&final_summary);
-        store.stage_proposals(meta, policy, raw_proposals)?;
-
-        if apply && !meta.proposals.is_empty() {
-            println!("\n------------------------------------------------------------");
-            println!("[Applied Proposals]");
-            println!("------------------------------------------------------------");
-            let lines = store
-                .apply_run_proposals(meta, policy, &registry, Some(audit), false)
-                .await?;
-            for line in lines {
-                println!("- {line}");
-            }
+        if !apply || auto_fix_retries == 0 {
+            return Ok(());
         }
 
-        let saved_dir = store.complete_run(meta, final_summary)?;
+        let mut latest_proposals = meta.proposals.clone();
+        let mut prev_run_id = meta.id.clone();
+        let mut touched_files: Vec<String> = latest_proposals
+            .iter()
+            .filter(|p| p.kind == "write_file" && p.applied)
+            .map(|p| p.target.clone())
+            .collect();
 
-        println!("\n============================================================");
-        println!("[run log saved: {}]", saved_dir.display());
-        if !meta.proposals.is_empty() && !apply {
+        for retry_idx in 1..=auto_fix_retries {
+            // ポリシー拒否やユーザーの [y/N] 拒否（applied=false）がある場合は自動リトライしない
+            let has_blocked_or_rejected = latest_proposals
+                .iter()
+                .any(|p| !p.applied && p.status == "failed");
+            if has_blocked_or_rejected {
+                break;
+            }
+
+            let Some((failed_cmd, exit_code, error_snippet)) =
+                find_shell_nonzero_exit(&latest_proposals)
+            else {
+                break;
+            };
+
+            println!("\n============================================================");
             println!(
-                "[{}件の未適用提案があります]\n  ログ確認: `cargo run -- logs show {}`\n  差分確認: `cargo run -- logs diff {}`\n  提案適用: `cargo run -- logs apply {}`",
-                meta.proposals.len(),
-                meta.id,
-                meta.id,
-                meta.id
+                ">> [Auto-Fix {retry_idx}/{auto_fix_retries}] コマンドエラー (exit_code={exit_code}) を検知したため自動修正を実行します"
             );
+            println!("   failed cmd: {failed_cmd}");
+            println!("============================================================");
+
+            let files_hint = if touched_files.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n関連ファイル（最新内容を確認して修正してください）: {}",
+                    touched_files.join(", ")
+                )
+            };
+
+            let fix_task = format!(
+                "元のタスク:\n{original_user_task}\n{files_hint}\n\n直前の実行コマンド `{failed_cmd}` が exit_code: {exit_code} で失敗しました。エラー出力を確認し、必要なファイルを修正して再度コマンドを実行する案を出してください。\n\nエラー出力:\n{error_snippet}"
+            );
+
+            let mut fix_meta = store.create_run_with_parent(
+                "council",
+                &policy.workspace_root_display(),
+                &fix_task,
+                Some(&root_task_id),
+                Some(&prev_run_id),
+            )?;
+
+            execute_single_council_attempt(
+                cfg,
+                client,
+                policy,
+                &registry,
+                audit,
+                store,
+                &mut fix_meta,
+                true,
+                stream,
+                false,
+            )
+            .await?;
+
+            for p in &fix_meta.proposals {
+                if p.kind == "write_file" && p.applied && !touched_files.contains(&p.target) {
+                    touched_files.push(p.target.clone());
+                }
+            }
+            prev_run_id = fix_meta.id.clone();
+            latest_proposals = fix_meta.proposals;
         }
-        println!("============================================================");
     } else {
+        let task = meta.task.clone();
         let resume_cp = if in_place_resume {
             let workspace_str = cfg.agent.workspace_dir.display().to_string();
             let sys_prompt = default_system_prompt(&workspace_str);
@@ -664,6 +827,108 @@ async fn run_with_meta(
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_single_council_attempt(
+    cfg: &AppConfig,
+    client: &OllamaClient,
+    policy: &PolicyEngine,
+    registry: &ToolRegistry,
+    audit: &AuditLogger,
+    store: &RunStore,
+    meta: &mut run_store::RunMeta,
+    apply: bool,
+    stream: bool,
+    in_place_resume: bool,
+) -> Result<()> {
+    let task = meta.task.clone();
+    let workspace_ctx = build_workspace_context(policy, &task);
+    let c_cfg = build_council_config(cfg, stream);
+    let resume_cp = if in_place_resume {
+        Some(store.load_or_reconstruct_council_checkpoint(
+            meta,
+            &workspace_ctx,
+            c_cfg.rounds,
+        )?)
+    } else {
+        None
+    };
+
+    let final_summary = match council::run_council_streaming(
+        client,
+        &c_cfg,
+        &workspace_ctx,
+        &task,
+        store,
+        meta,
+        resume_cp,
+    )
+    .await
+    {
+        Ok(summary) => summary,
+        Err(err) => {
+            let saved_dir = store.fail_run(meta, &format!("{err:#}"))?;
+            eprintln!(
+                "\n[partial run log & checkpoint saved (status=failed): {}]\n  再開コマンド: `cargo run -- resume {}`",
+                saved_dir.display(),
+                meta.id
+            );
+            return Err(err);
+        }
+    };
+
+    let raw_proposals = run_store::extract_raw_proposals(&final_summary);
+    store.stage_proposals(meta, policy, raw_proposals)?;
+
+    if apply && !meta.proposals.is_empty() {
+        println!("\n------------------------------------------------------------");
+        println!("[Auto-Applying Safe Proposals]");
+        println!("------------------------------------------------------------");
+        let lines = store
+            .apply_run_proposals(meta, policy, registry, Some(audit), false)
+            .await?;
+        for line in lines {
+            println!("- {line}");
+        }
+    }
+
+    let saved_dir = store.complete_run(meta, final_summary)?;
+
+    println!("\n============================================================");
+    println!("[run log saved: {}]", saved_dir.display());
+    if !meta.proposals.is_empty() && !apply {
+        println!(
+            "[{}件の未適用提案があります (dry-run)]\n  ログ確認: `cargo run -- logs show {}`\n  差分確認: `cargo run -- logs diff {}`\n  提案適用: `cargo run -- logs apply {}`",
+            meta.proposals.len(),
+            meta.id,
+            meta.id,
+            meta.id
+        );
+    }
+    println!("============================================================");
+    Ok(())
+}
+
+fn find_shell_nonzero_exit(proposals: &[ProposalRecord]) -> Option<(String, i32, String)> {
+    for p in proposals {
+        if p.kind != "run_shell" || !p.applied {
+            continue;
+        }
+        let Some(first_line) = p.result.lines().next() else {
+            continue;
+        };
+        let Some(code_str) = first_line.trim().strip_prefix("exit_code:") else {
+            continue;
+        };
+        if let Ok(code) = code_str.trim().parse::<i32>() {
+            if code != 0 {
+                let snippet: String = p.result.chars().take(1600).collect();
+                return Some((p.target.clone(), code, snippet));
+            }
+        }
+    }
+    None
 }
 
 fn build_council_config(cfg: &AppConfig, stream: bool) -> CouncilConfig {
@@ -763,7 +1028,9 @@ fn collect_workspace_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<
         let name = entry.file_name().to_string_lossy().to_string();
         if matches!(name.as_str(), ".git" | "target" | "data" | "old_update")
             || (name.starts_with("project_bundle") && name.ends_with(".txt"))
-            || ((name.starts_with("apply_updates") || name.starts_with("apply_phase"))
+            || ((name.starts_with("apply_updates")
+                || name.starts_with("apply_phase")
+                || name.starts_with("apply_fence"))
                 && (name.ends_with(".sh") || name.ends_with(".ps1")))
         {
             continue;

@@ -8,13 +8,24 @@ use serde_json::Value;
 pub struct ToolRegistry {
     policy: PolicyEngine,
     approval_mode: ApprovalMode,
+    shell_timeout_secs: u64,
 }
 
 impl ToolRegistry {
+    #[allow(dead_code)]
     pub fn new(policy: PolicyEngine, approval_mode: ApprovalMode) -> Self {
+        Self::with_shell_timeout(policy, approval_mode, 300)
+    }
+
+    pub fn with_shell_timeout(
+        policy: PolicyEngine,
+        approval_mode: ApprovalMode,
+        shell_timeout_secs: u64,
+    ) -> Self {
         Self {
             policy,
             approval_mode,
+            shell_timeout_secs: shell_timeout_secs.max(1),
         }
     }
 
@@ -60,10 +71,16 @@ impl ToolRegistry {
         let args = normalize_arguments(raw_args)?;
         match name {
             "read_file" => fs_tool::exec_read_file(&self.policy, args),
-            "write_file" => fs_tool::exec_write_file(&self.policy, args),
+            "write_file" => fs_tool::exec_write_file(&self.policy, self.approval_mode, args),
             "list_dir" => fs_tool::exec_list_dir(&self.policy, args),
             "run_shell" => {
-                shell_tool::exec_run_shell(&self.policy, self.approval_mode, args).await
+                shell_tool::exec_run_shell(
+                    &self.policy,
+                    self.approval_mode,
+                    self.shell_timeout_secs,
+                    args,
+                )
+                .await
             }
             other => bail!("unknown tool: {other}"),
         }

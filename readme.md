@@ -1,7 +1,7 @@
 # ollama-agent-rs
 
 ローカルLLM（[Ollama](https://ollama.com/)）を利用した、Rust製の自律型AIコーディングエージェントです。
-外部APIキー不要の完全ローカル環境で、**3役合議（Planner / Reviewer / Executor）** または **単体ツール実行ループ** による計画作成・差分確認・ファイル編集・コマンド実行・ロールバック・**チェックポイント再開（Phase 2: SQLite 対応）**・**世代管理と自動整理（Phase 3）** を行えます。
+外部APIキー不要の完全ローカル環境で、**3役合議（Planner / Reviewer / Executor）**・**安全な自動承認＆自動実行（Phase 4）**・**ビルドエラーの自動自己修復**・**チェックポイント再開（SQLite 対応）**・**ロールバック＆世代管理**を行えます。
 
 ---
 
@@ -12,78 +12,68 @@
 cargo run -- models
 ```
 
-### 1. 基本の3ステップ（案の作成 → 差分確認＆適用 → ロールバック）
+### 1. 自動実行フロー（既定: 案の作成 → 安全判定 → 自動適用＆テスト実行 → エラー時は自動自己修復）
+ワーキングエリア内の通常ファイル編集と、`config.toml` の `allowed_commands` に登録された安全なコマンド（`cargo check` / `cargo test` / `cargo run` 等）は、**`[y/N]` の入力なしで最後まで自動実行**されます。
+
 ```powershell
-# ① 案を作成する（ファイルはまだ書き換わらない）
-cargo run -- run 'examples/demo/src/main.rs と examples/demo/Cargo.toml を作成して挨拶を出力して（既存の src/main.rs は変更しないこと）'
+# これ1本で計画 → レビュー → ファイル生成 → cargo run 実行（エラー時は最大2回の自動修正）まで完了します
+cargo run -- run 'examples/stats に平均・分散・標準偏差を計算する独立した Rust プロジェクト（Cargo.toml と src/main.rs）を作成して実行して'
 
-# ② 差分を確認して適用する（コマンド実行も許可する場合は --allow-shell）
-cargo run -- logs diff
-cargo run -- logs apply --allow-shell
-
-# ③ 変更前に戻したい場合（スナップショットから復元 / 新規ファイル削除）
+# 実行結果に問題があり、変更前に戻したい場合（スナップショット復元 / 新規ファイル削除）
 cargo run -- logs rollback
 ```
 
-### 2. 途中で止まった作業を再開する（Phase 2: チェックポイント再開）
+※ワークスペース外のパス参照、リスト外のコマンド（`curl` や `del`、リダイレクト `>` 等）、およびエージェント自身のコアファイル（`src/` やルートの `Cargo.toml`、`config.toml`）への上書きが提案された場合のみ、自動的に一時停止して `[y/N]` の確認を求めます（`denied_commands` や `.git` / `.env` への書き込みは常に即時ブロックされます）。
+
+### 2. 事前に差分を見てから手動適用したい場合（Dry-Run モード）
 ```powershell
-# 直近の失敗・中断ラン（status=failed / running）を自動で選んで再開
+# ① ファイルを書き換えずに提案と差分だけ保存する（--dry-run または --no-apply）
+cargo run -- run --dry-run 'examples/demo に挨拶プログラムを作成して'
+
+# ② 差分を確認してから適用する（許可リスト内コマンドは自動承認で実行されます）
+cargo run -- logs diff
+cargo run -- logs apply
+```
+
+### 3. 完全無人モード（確認プロンプト待ちで止めたくない場合）
+```powershell
+# 安全な操作だけ自動実行し、[y/N] が必要な操作はプロンプトを出さず自動スキップ（拒否）します
+cargo run -- run --non-interactive 'examples/fib にフィボナッチ数列プログラムを作成して cargo test を実行して'
+```
+
+### 4. 途中再開・履歴検索・古いログの整理
+```powershell
+# 中断・失敗ランの再開
 cargo run -- resume
 
-# 特定の ID を指定して再開、または完了済みランを引き継いで追加指示
-cargo run -- resume run-1798530178
-cargo run -- run --resume run-1798540096 '挨拶メッセージを2行に増やして'
-```
-
-### 3. SQLite インデックスから履歴を一覧・検索・集計する（Phase 2）
-```powershell
+# SQLite 履歴一覧・検索・統計
 cargo run -- logs list
-cargo run -- logs list --status failed
-cargo run -- logs search phase1_demo
+cargo run -- logs search matrix_calc
 cargo run -- logs stats
-```
 
-### 4. 古いログやバックアップを整理する（Phase 3: 保持ポリシー管理）
-デフォルトは **Dry-Run（削除候補と解放容量のプレビューのみ）** で動作するため安全に確認できます。
-
-```powershell
-# ① 削除候補と保護対象をプレビューする（ファイルは削除されない）
+# 古いログやバックアップの整理（プレビュー → --execute で削除）
 cargo run -- logs prune
-
-# ② 実際に古いログ・バックアップを削除し、SQLite を最適化する（VACUUM）
-cargo run -- logs prune --execute
-
-# ③ 保持件数や日数を一時的に指定して整理する例（最新5件のランと最新3件のバックアップだけ残す）
-cargo run -- logs prune --keep-runs 5 --keep-backups 3
-cargo run -- logs prune --keep-runs 5 --keep-backups 3 --execute
+cargo run -- logs prune --keep-backups 3 --execute
 ```
 
 ---
 
-## `config.toml` の保持ポリシー設定（`[storage]`）
+## 自動承認とガードレールの設定（`config.toml`）
 
+### `[agent]` セクション
 | キー | デフォルト | 説明 |
 | :--- | :--- | :--- |
-| `keep_runs` | `50` | `data/runs/` に残す最大世代数（`0` で無制限） |
-| `max_run_age_days` | `30` | `data/runs/` の最大保持日数（`0` で無制限） |
-| `keep_backups` | `10` | `data/backups/` に残す最大世代数（`0` で無制限） |
-| `max_backup_age_days` | `30` | `data/backups/` の最大保持日数（`0` で無制限） |
-| `protect_unapplied_runs` | `true` | 未適用提案（`proposed`）が残っているランを削除から保護 |
-| `auto_prune` | `false` | `true` にすると `run` / `resume` 完了時に自動整理を実行 |
+| `workspace_dir` | `"."` | 編集・コマンド実行を許可するワーキングエリアのルート |
+| `auto_apply` | `true` | `run` / `resume` 完了時に提案を自動適用する（`--dry-run` で一時無効化） |
+| `approval_policy` | `"auto_safe"` | `"auto_safe"`（安全操作のみ自動承認）/ `"non_interactive"`（要確認操作は自動拒否）/ `"prompt"`（毎回確認）/ `"deny"`（シェル禁止） |
+| `shell_timeout_secs` | `300` | シェルコマンド1回あたりのタイムアウト秒数 |
+| `auto_fix_retries` | `2` | コマンドが非ゼロ終了（コンパイルエラー等）した際の自動修正リトライ上限（`0` で無効） |
 
-※実行中（`running`）のランや、直近の再開可能な失敗ラン（最新の `failed` 1件）もデフォルトで保護されます。
-
----
-
-## CLI `logs` サブコマンド一覧
-
-| サブコマンド | 説明 |
+### `[guardrails]` セクション
+| キー | 役割 |
 | :--- | :--- |
-| `logs list` | 実行履歴を一覧表示（`--status <状態>`、`--limit <件数>`） |
-| `logs search <QUERY>` | タスク・対象ファイルパス・コマンド・エラー・発言プレビューから横断検索 |
-| `logs stats` | SQLite インデックスの件数サマリーを表示 |
-| `logs show [ID]` | 実行サマリーを Markdown 形式で表示（省略時は `latest`） |
-| `logs diff [ID]` | 提案されたファイル変更の unified diff（`.patch`）とコマンド案を表示 |
-| `logs apply [ID]` | 未適用の提案を適用（`--allow-shell`、`--force`） |
-| `logs rollback [ID]` | 適用済みのファイル編集を実行前スナップショットから復元（`--force`） |
-| `logs prune` | 保持ポリシーに基づき古い `runs/` や `backups/` をプレビュー／削除（`--execute` で実行） |
+| `allowed_commands` | 自動承認するコマンドの先頭トークン一覧（例: `"cargo check"`, `"cargo test"`, `"cargo build"`, `"cargo run"`, `"git status"`）。パイプ `\|` やリダイレクト `>`、ワークスペース外パスが含まれる場合は自動承認されず確認に回ります |
+| `denied_commands` | 承認モードに関わらず常に即時ブロックする危険コマンド文字列 |
+| `denied_paths` | 書き込みを常に禁止するパス（既定: `[".git", ".env", "data"]`） |
+| `protected_paths` | 上書き前に `[y/N]` 承認を要求するパス（既定: `["config.toml", "config.toml.example"]`） |
+| `protect_agent_core` | `true` の場合、エージェント自身の `Cargo.toml`・`src/`・`prompts/` の誤上書きに対して `[y/N]` 確認を要求します（`examples/` や別フォルダの `workspace_dir` は自動編集可能） |

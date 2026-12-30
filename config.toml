@@ -15,10 +15,33 @@ max_steps = 12
 workspace_dir = "."
 require_shell_approval = true
 max_context_messages = 32
+auto_apply = true
+approval_policy = "auto_safe"
+shell_timeout_secs = 300
+auto_fix_retries = 2
 
 [guardrails]
 denied_commands = ["rm -rf /", "mkfs", "dd ", "shutdown", "reboot"]
 mask_env_patterns = ["API_KEY", "SECRET", "TOKEN", "PASSWORD"]
+allowed_commands = [
+    "cargo check",
+    "cargo test",
+    "cargo build",
+    "cargo run",
+    "cargo clippy",
+    "cargo fmt",
+    "cargo bench",
+    "cargo doc",
+    "cargo --version",
+    "rustc --version",
+    "git status",
+    "git diff",
+    "git log",
+    "git branch",
+]
+denied_paths = [".git", ".env", "data"]
+protected_paths = ["config.toml", "config.toml.example"]
+protect_agent_core = true
 
 [storage]
 db_path = "./data/agent.sqlite"

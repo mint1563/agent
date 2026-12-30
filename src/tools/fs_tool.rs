@@ -1,3 +1,4 @@
+use crate::guardrails::approval::{confirm_write_decision, ApprovalMode};
 use crate::guardrails::policy::PolicyEngine;
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -87,9 +88,15 @@ pub fn exec_read_file(policy: &PolicyEngine, args: Value) -> Result<String> {
     Ok(policy.mask_secrets(&out))
 }
 
-pub fn exec_write_file(policy: &PolicyEngine, args: Value) -> Result<String> {
+pub fn exec_write_file(
+    policy: &PolicyEngine,
+    approval_mode: ApprovalMode,
+    args: Value,
+) -> Result<String> {
     let parsed: WriteArgs = serde_json::from_value(args).context("invalid write_file arguments")?;
-    let path = policy.resolve_writable_path(&parsed.path)?;
+    let (path, decision) = policy.evaluate_write_path(&parsed.path)?;
+    confirm_write_decision(approval_mode, &parsed.path, &decision)?;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
