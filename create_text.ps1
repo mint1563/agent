@@ -1,4 +1,4 @@
-# create_text.ps1
+﻿# create_text.ps1
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 

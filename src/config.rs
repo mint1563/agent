@@ -1,7 +1,37 @@
 use crate::ollama::types::ModelOptions;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicyConfig {
+    #[default]
+    AutoSafe,
+    NonInteractive,
+    Prompt,
+    Deny,
+}
+
+impl ApprovalPolicyConfig {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoSafe => "auto_safe",
+            Self::NonInteractive => "non_interactive",
+            Self::Prompt => "prompt",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+impl Deref for ApprovalPolicyConfig {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
@@ -51,47 +81,30 @@ impl OllamaConfig {
 pub struct AgentConfig {
     pub max_steps: usize,
     pub workspace_dir: PathBuf,
-    #[allow(dead_code)]
-    #[serde(default = "default_true")]
-    pub require_shell_approval: bool,
     #[serde(default = "default_max_context_messages")]
     pub max_context_messages: usize,
-    /// 合議完了後に第1段階（安全判定済み）の提案を自動で適用・実行するか
     #[serde(default = "default_true")]
     pub auto_apply: bool,
-    /// 承認モード（すべてホワイトリスト上限内で動作）:
-    /// "auto_safe" | "non_interactive" | "prompt" | "deny"
-    #[serde(default = "default_approval_policy")]
-    pub approval_policy: String,
-    /// `run_shell` の既定タイムアウト秒数（`cargo build` 等を考慮して既定 300 秒）
+    #[serde(default)]
+    pub approval_policy: ApprovalPolicyConfig,
     #[serde(default = "default_shell_timeout_secs")]
     pub shell_timeout_secs: u64,
-    /// 自動実行したコマンドが非ゼロ終了（ビルドエラー等）した場合の自動自己修復リトライ回数
     #[serde(default = "default_auto_fix_retries")]
     pub auto_fix_retries: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GuardrailsConfig {
-    /// 第3段階（即時ブロック）に追加する禁止パターン（バイナリ内蔵禁止リストと合算）
     #[serde(default)]
     pub denied_commands: Vec<String>,
-    /// 第1段階（人手不要で自動実行）のホワイトリスト（バイナリ内蔵 `BUILTIN_AUTO_WHITELIST` との積集合で制限）
     #[serde(default = "default_allowed_commands")]
     pub allowed_commands: Vec<String>,
-    /// 第2段階（`[y/N]` 手動承認で実行可能）のホワイトリスト（バイナリ内蔵 `BUILTIN_PROMPT_WHITELIST` との積集合で制限）
     #[serde(default = "default_prompt_commands")]
     pub prompt_commands: Vec<String>,
-    /// 書き込みを常にブロックする追加パス（バイナリ内蔵の中枢保護パスと合算）
     #[serde(default = "default_denied_paths")]
     pub denied_paths: Vec<String>,
-    /// 上書き前に `[y/N]` 承認を要求するパス
     #[serde(default = "default_protected_paths")]
     pub protected_paths: Vec<String>,
-    /// 後方互換用フィールド（値に関わらずバイナリ内蔵のエージェント中枢保護は常時強制される）
-    #[allow(dead_code)]
-    #[serde(default = "default_true")]
-    pub protect_agent_core: bool,
     #[serde(default)]
     pub mask_env_patterns: Vec<String>,
 }
@@ -104,7 +117,6 @@ impl Default for GuardrailsConfig {
             prompt_commands: default_prompt_commands(),
             denied_paths: default_denied_paths(),
             protected_paths: default_protected_paths(),
-            protect_agent_core: true,
             mask_env_patterns: Vec::new(),
         }
     }
@@ -150,9 +162,6 @@ pub struct CouncilFileConfig {
 
 fn default_true() -> bool {
     true
-}
-fn default_approval_policy() -> String {
-    "auto_safe".to_string()
 }
 fn default_shell_timeout_secs() -> u64 {
     300
@@ -302,14 +311,6 @@ impl AppConfig {
         ensure!(
             self.agent.shell_timeout_secs > 0,
             "agent.shell_timeout_secs must be > 0"
-        );
-        let pol = self.agent.approval_policy.trim().to_ascii_lowercase();
-        ensure!(
-            matches!(
-                pol.as_str(),
-                "auto_safe" | "non_interactive" | "prompt" | "deny"
-            ),
-            "agent.approval_policy must be one of: auto_safe, non_interactive, prompt, deny"
         );
         Ok(())
     }

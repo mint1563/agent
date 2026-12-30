@@ -5,6 +5,7 @@ use crate::ollama::types::{FunctionSchema, ToolDefinition};
 use anyhow::{bail, Result};
 use serde_json::Value;
 
+#[derive(Clone)]
 pub struct ToolRegistry {
     policy: PolicyEngine,
     approval_mode: ApprovalMode,
@@ -12,10 +13,6 @@ pub struct ToolRegistry {
 }
 
 impl ToolRegistry {
-    #[allow(dead_code)]
-    pub fn new(policy: PolicyEngine, approval_mode: ApprovalMode) -> Self {
-        Self::with_shell_timeout(policy, approval_mode, 300)
-    }
 
     pub fn with_shell_timeout(
         policy: PolicyEngine,

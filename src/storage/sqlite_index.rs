@@ -1,6 +1,6 @@
 use super::council_log::MeetingLog;
 use super::hash::sha256_str;
-use super::run_store::{RunListEntry, RunMeta, TurnRecord};
+use super::types::{RunListEntry, RunMeta, RunMode, RunStatus, TurnRecord};
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
@@ -211,8 +211,8 @@ impl SqliteIndex {
                 params![
                     meta.id,
                     task_id,
-                    meta.mode,
-                    meta.status,
+                    meta.mode.as_str(),
+                    meta.status.as_str(),
                     meta.workspace_root,
                     meta.task,
                     meta.turn_count as i64,
@@ -245,13 +245,13 @@ impl SqliteIndex {
                     params![
                         meta.id,
                         p.index as i64,
-                        p.kind,
+                        p.kind.as_str(),
                         p.target,
                         p.payload,
                         p.content_sha256,
                         p.before_hash,
                         p.after_hash,
-                        p.status,
+                        p.status.as_str(),
                         i64::from(p.applied),
                         p.result,
                     ],
@@ -526,10 +526,12 @@ impl SqliteIndex {
 }
 
 fn map_run_list_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunListEntry> {
+    let mode_raw = row.get::<_, String>(1)?;
+    let status_raw = row.get::<_, String>(2)?;
     Ok(RunListEntry {
         id: row.get::<_, String>(0)?,
-        mode: row.get::<_, String>(1)?,
-        status: row.get::<_, String>(2)?,
+        mode: RunMode::from_str_lossy(&mode_raw),
+        status: RunStatus::from_str_lossy(&status_raw),
         turn_count: row.get::<_, i64>(3)?.max(0) as usize,
         proposal_total: row.get::<_, i64>(4)?.max(0) as usize,
         proposal_applied: row.get::<_, i64>(5)?.max(0) as usize,

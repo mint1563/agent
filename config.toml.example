@@ -13,11 +13,9 @@ top_p = 0.9
 [agent]
 max_steps = 12
 workspace_dir = "."
-require_shell_approval = true
 max_context_messages = 32
-# Phase 4: 自動適用・3段階ホワイトリスト承認・自己修復設定
 auto_apply = true
-# "auto_safe" | "non_interactive" | "prompt" | "deny"（いずれもバイナリ内蔵ホワイトリスト上限内で動作）
+# "auto_safe" | "non_interactive" | "prompt" | "deny"
 approval_policy = "auto_safe"
 shell_timeout_secs = 300
 auto_fix_retries = 2
@@ -34,7 +32,7 @@ denied_commands = [
     "format ",
 ]
 mask_env_patterns = ["API_KEY", "SECRET", "TOKEN", "PASSWORD"]
-# 第1段階（人手不要で自動実行）: バイナリ内蔵 BUILTIN_AUTO_WHITELIST との AND 条件で有効化
+# 第1段階（自動実行ホワイトリスト: バイナリ内蔵 BUILTIN_AUTO_WHITELIST との積集合）
 allowed_commands = [
     "cargo check",
     "cargo test",
@@ -51,8 +49,7 @@ allowed_commands = [
     "git log",
     "git branch",
 ]
-# 第2段階（[y/N] 手動承認で実行）: バイナリ内蔵 BUILTIN_PROMPT_WHITELIST との AND 条件で有効化
-# ※第1・第2のいずれにも含まれないコマンドはすべて第3段階（即時ブロック）
+# 第2段階（[y/N] 手動承認ホワイトリスト: バイナリ内蔵 BUILTIN_PROMPT_WHITELIST との積集合）
 prompt_commands = [
     "cargo add",
     "cargo remove",
@@ -75,15 +72,12 @@ prompt_commands = [
     "type",
     "cat",
 ]
-# 第3段階（書き込み即時ブロック）: バイナリ内蔵の中枢ロック（config.toml, src/, prompts/, Cargo.toml, .cargo/, *.ps1 等）に常時合算
 denied_paths = [".git", ".env", ".cargo", "data"]
-# 第2段階（上書き前に [y/N] 承認を要求するパス）
 protected_paths = ["readme.md"]
 
 [storage]
 db_path = "./data/agent.sqlite"
 audit_log_path = "./data/audit.jsonl"
-# Phase 3: 保持ポリシー設定（0 を指定すると件数・日数の上限なし）
 keep_runs = 50
 max_run_age_days = 30
 keep_backups = 10

@@ -13,7 +13,6 @@ top_p = 0.9
 [agent]
 max_steps = 12
 workspace_dir = "."
-require_shell_approval = true
 max_context_messages = 32
 auto_apply = true
 approval_policy = "auto_safe"
@@ -39,9 +38,8 @@ allowed_commands = [
     "git log",
     "git branch",
 ]
-denied_paths = [".git", ".env", "data"]
-protected_paths = ["config.toml", "config.toml.example"]
-protect_agent_core = true
+denied_paths = [".git", ".env", ".cargo", "data"]
+protected_paths = ["readme.md"]
 prompt_commands = [
     "cargo add",
     "cargo remove",

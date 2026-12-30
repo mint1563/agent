@@ -1,20 +1,20 @@
+use super::types::format_unix_jst;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CouncilTurn {
     pub round: usize,
-    pub role: String, // "planner" | "reviewer" | "executor"
+    pub role: String,
     pub model: String,
     pub content: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionProposal {
-    pub kind: String, // "write_file" | "run_shell"
+    pub kind: String,
     pub target: String,
     pub payload: String,
     pub applied: bool,
@@ -43,17 +43,9 @@ impl CouncilLogStore {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("./data"));
-        let root_dir = base_dir.join("meetings");
-        Ok(Self { root_dir })
-    }
-
-    #[allow(dead_code)]
-    pub fn new_id() -> String {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        format!("meeting-{secs}")
+        Ok(Self {
+            root_dir: base_dir.join("meetings"),
+        })
     }
 
     pub fn exists(&self, id: &str) -> bool {
@@ -107,8 +99,10 @@ impl CouncilLogStore {
         let mut out = String::new();
         out.push_str(&format!("# {}\n\n", log.id));
         out.push_str(&format!(
-            "- Task: {}\n- Timestamp (unix): {}\n\n",
-            log.task, log.created_at_unix_secs
+            "- Task: {}\n- Created: {} (`{}`)\n\n",
+            log.task,
+            format_unix_jst(log.created_at_unix_secs),
+            log.created_at_unix_secs
         ));
 
         out.push_str("## 会議ログ\n\n");

@@ -1,6 +1,7 @@
 use super::audit::AuditLogger;
 use super::council_log::MeetingLog;
-use super::run_store::{RunMeta, RunStore};
+use super::run_store::RunStore;
+use super::types::{ProposalStatus, RunMeta, RunStatus};
 use crate::config::StorageConfig;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection};
@@ -95,7 +96,7 @@ struct ScannedRunDir {
     id: String,
     path: PathBuf,
     ts_secs: u64,
-    status: String,
+    status: Option<RunStatus>,
     has_unapplied: bool,
 }
 
@@ -186,13 +187,16 @@ pub fn build_prune_plan(storage_cfg: &StorageConfig, opts: &PruneOptions) -> Res
             let (ts_secs, status, has_unapplied) = if let Ok(raw) = fs::read_to_string(&meta_path) {
                 if let Ok(meta) = serde_json::from_str::<RunMeta>(&raw) {
                     let ts = meta.updated_at_unix_secs.max(meta.created_at_unix_secs);
-                    let unapplied = meta.proposals.iter().any(|p| p.status == "proposed");
-                    (ts, meta.status, unapplied)
+                    let unapplied = meta
+                        .proposals
+                        .iter()
+                        .any(|p| p.status == ProposalStatus::Proposed);
+                    (ts, Some(meta.status), unapplied)
                 } else {
-                    (dir_mtime_secs(&path), "unknown".to_string(), false)
+                    (dir_mtime_secs(&path), None, false)
                 }
             } else {
-                (dir_mtime_secs(&path), "unknown".to_string(), false)
+                (dir_mtime_secs(&path), None, false)
             };
             scanned_runs.push(ScannedRunDir {
                 id,
@@ -208,12 +212,12 @@ pub fn build_prune_plan(storage_cfg: &StorageConfig, opts: &PruneOptions) -> Res
     let runs_scanned = scanned_runs.len();
     let latest_failed_id = scanned_runs
         .iter()
-        .find(|r| r.status == "failed")
+        .find(|r| r.status == Some(RunStatus::Failed))
         .map(|r| r.id.clone());
 
     let mut runs_kept = 0usize;
     for r in scanned_runs {
-        if r.status == "running" {
+        if r.status == Some(RunStatus::Running) {
             protected.push(ProtectedItem {
                 id: r.id,
                 reason: "status=running (active or interrupted)".to_string(),
