@@ -15,8 +15,9 @@ max_steps = 12
 workspace_dir = "."
 require_shell_approval = true
 max_context_messages = 32
-# Phase 4: 自動適用・スマート承認・自己修復設定
+# Phase 4: 自動適用・3段階ホワイトリスト承認・自己修復設定
 auto_apply = true
+# "auto_safe" | "non_interactive" | "prompt" | "deny"（いずれもバイナリ内蔵ホワイトリスト上限内で動作）
 approval_policy = "auto_safe"
 shell_timeout_secs = 300
 auto_fix_retries = 2
@@ -33,7 +34,7 @@ denied_commands = [
     "format ",
 ]
 mask_env_patterns = ["API_KEY", "SECRET", "TOKEN", "PASSWORD"]
-# 人の承認なしで自動実行を許可するコマンド（ワークスペース内かつ危険な演算子を含まない場合のみ）
+# 第1段階（人手不要で自動実行）: バイナリ内蔵 BUILTIN_AUTO_WHITELIST との AND 条件で有効化
 allowed_commands = [
     "cargo check",
     "cargo test",
@@ -50,11 +51,34 @@ allowed_commands = [
     "git log",
     "git branch",
 ]
-# 書き込みを常にブロックするパス
-denied_paths = [".git", ".env", "data"]
-# 上書き前に [y/N] の承認を要求するパス（protect_agent_core = true の場合はエージェント自身の src/ 等も自動保護）
-protected_paths = ["config.toml", "config.toml.example"]
-protect_agent_core = true
+# 第2段階（[y/N] 手動承認で実行）: バイナリ内蔵 BUILTIN_PROMPT_WHITELIST との AND 条件で有効化
+# ※第1・第2のいずれにも含まれないコマンドはすべて第3段階（即時ブロック）
+prompt_commands = [
+    "cargo add",
+    "cargo remove",
+    "cargo update",
+    "cargo clean",
+    "cargo new",
+    "cargo init",
+    "cargo tree",
+    "rustc",
+    "rustfmt",
+    "git add",
+    "git commit",
+    "git switch",
+    "git checkout",
+    "git restore",
+    "git stash",
+    "mkdir",
+    "dir",
+    "ls",
+    "type",
+    "cat",
+]
+# 第3段階（書き込み即時ブロック）: バイナリ内蔵の中枢ロック（config.toml, src/, prompts/, Cargo.toml, .cargo/, *.ps1 等）に常時合算
+denied_paths = [".git", ".env", ".cargo", "data"]
+# 第2段階（上書き前に [y/N] 承認を要求するパス）
+protected_paths = ["readme.md"]
 
 [storage]
 db_path = "./data/agent.sqlite"

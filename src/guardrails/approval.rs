@@ -4,17 +4,14 @@ use std::io::{self, BufRead, Write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalMode {
-    /// 許可リスト内の安全なコマンドと通常ワークスペース編集を自動承認し、
-    /// リスト外コマンド・保護ファイル・ワークスペース外参照のみ [y/N] で確認する（既定）
+    /// 既定: 第1段階を自動承認し、第2段階のみ [y/N] で確認、第3段階は即ブロック
     AutoSafe,
-    /// AutoSafe と同じ判定を行うが、人の確認が必要な操作はプロンプトを出さずに自動拒否する
+    /// 完全無人モード: 第1段階のみ自動承認し、第2・第3段階は確認を出さず自動拒否
     AutoSafeNonInteractive,
-    /// すべてのシェルコマンドと保護ファイル編集で毎回 [y/N] を確認する
+    /// 厳格確認モード: 第1・第2段階ともに毎回 [y/N] で確認し、第3段階は即ブロック
     PromptAll,
-    /// シェルコマンド実行をすべて拒否する
+    /// シェル禁止モード: シェル実行はすべて拒否（ファイル操作は AutoSafe と同様）
     DenyShell,
-    /// `denied_commands` とワークスペース外参照を除き、確認プロンプトなしで実行する
-    AllowAll,
 }
 
 fn prompt_yes_no(prompt_label: &str) -> Result<bool> {
@@ -37,21 +34,22 @@ pub fn confirm_shell_decision(
 ) -> Result<()> {
     match decision {
         CommandDecision::Denied(reason) => {
-            bail!("shell command blocked by policy: {reason}");
+            bail!("[TIER-3 BLOCKED] {reason}: `{command}`");
         }
         CommandDecision::AutoApproved { matched_rules } => match mode {
-            ApprovalMode::AutoSafe | ApprovalMode::AutoSafeNonInteractive | ApprovalMode::AllowAll => {
+            ApprovalMode::AutoSafe | ApprovalMode::AutoSafeNonInteractive => {
                 println!(
-                    "[AUTO-APPROVED] cmd: {command} (rules: {})",
+                    "[TIER-1 AUTO-APPROVED] cmd: {command} (whitelist: {})",
                     matched_rules.join(", ")
                 );
                 Ok(())
             }
             ApprovalMode::DenyShell => {
-                bail!("shell execution denied by approval policy (mode=deny)");
+                bail!("[TIER-3 BLOCKED] shell execution disabled (mode=deny): `{command}`");
             }
             ApprovalMode::PromptAll => {
-                eprintln!("[APPROVAL REQUIRED] cwd={cwd}");
+                eprintln!("[TIER-1 -> PROMPT_ALL] cwd={cwd}");
+                eprintln!("  whitelist: {}", matched_rules.join(", "));
                 eprintln!("  cmd: {command}");
                 if prompt_yes_no("Execute?")? {
                     Ok(())
@@ -62,22 +60,19 @@ pub fn confirm_shell_decision(
         },
         CommandDecision::NeedsApproval {
             reason,
-            outside_workspace,
+            matched_rules,
         } => match mode {
             ApprovalMode::DenyShell => {
-                bail!("shell execution denied by approval policy ({reason})");
+                bail!("[TIER-3 BLOCKED] shell execution disabled ({reason}): `{command}`");
             }
             ApprovalMode::AutoSafeNonInteractive => {
                 bail!(
-                    "shell command blocked in non-interactive mode ({reason}): `{command}`"
+                    "[TIER-2 SKIPPED (non-interactive)] manual approval required ({reason}): `{command}`"
                 );
             }
-            ApprovalMode::AllowAll if !outside_workspace => {
-                println!("[AUTO-APPROVED: allow_all] cmd: {command}");
-                Ok(())
-            }
-            ApprovalMode::AutoSafe | ApprovalMode::PromptAll | ApprovalMode::AllowAll => {
-                eprintln!("[APPROVAL REQUIRED] reason: {reason}");
+            ApprovalMode::AutoSafe | ApprovalMode::PromptAll => {
+                eprintln!("[TIER-2 APPROVAL REQUIRED] {reason}");
+                eprintln!("  whitelist: {}", matched_rules.join(", "));
                 eprintln!("  cwd: {cwd}");
                 eprintln!("  cmd: {command}");
                 if prompt_yes_no("Execute?")? {
@@ -100,19 +95,16 @@ pub fn confirm_write_decision(
         WriteDecision::NeedsApproval(reason) => match mode {
             ApprovalMode::AutoSafeNonInteractive => {
                 bail!(
-                    "write to protected path blocked in non-interactive mode ({reason}): `{display_path}`"
+                    "[TIER-2 SKIPPED (non-interactive)] manual approval required for `{display_path}` ({reason})"
                 );
             }
-            ApprovalMode::AutoSafe
-            | ApprovalMode::PromptAll
-            | ApprovalMode::DenyShell
-            | ApprovalMode::AllowAll => {
-                eprintln!("[APPROVAL REQUIRED: PROTECTED FILE] {reason}");
+            ApprovalMode::AutoSafe | ApprovalMode::PromptAll | ApprovalMode::DenyShell => {
+                eprintln!("[TIER-2 APPROVAL REQUIRED: FILE WRITE] {reason}");
                 eprintln!("  target: {display_path}");
-                if prompt_yes_no("Overwrite protected file?")? {
+                if prompt_yes_no("Allow writing this file?")? {
                     Ok(())
                 } else {
-                    bail!("write to protected path `{display_path}` rejected by user");
+                    bail!("write to `{display_path}` rejected by user");
                 }
             }
         },

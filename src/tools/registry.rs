@@ -60,7 +60,7 @@ impl ToolRegistry {
                 kind: "function".to_string(),
                 function: FunctionSchema {
                     name: "run_shell".to_string(),
-                    description: "Run a shell command inside the workspace.".to_string(),
+                    description: "Run a whitelisted shell command inside the workspace.".to_string(),
                     parameters: shell_tool::run_shell_schema(),
                 },
             },

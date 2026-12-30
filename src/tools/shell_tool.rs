@@ -19,7 +19,7 @@ pub fn run_shell_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "command": { "type": "string", "description": "Shell command to run inside the workspace" },
+            "command": { "type": "string", "description": "Whitelisted shell command to run inside the workspace" },
             "timeout_secs": { "type": "integer", "description": "Timeout in seconds (1..=3600)", "default": 300 }
         },
         "required": ["command"]

@@ -51,14 +51,16 @@ impl OllamaConfig {
 pub struct AgentConfig {
     pub max_steps: usize,
     pub workspace_dir: PathBuf,
+    #[allow(dead_code)]
     #[serde(default = "default_true")]
     pub require_shell_approval: bool,
     #[serde(default = "default_max_context_messages")]
     pub max_context_messages: usize,
-    /// 合議完了後に安全なファイル編集と許可リスト内コマンドを自動で適用・実行するか
+    /// 合議完了後に第1段階（安全判定済み）の提案を自動で適用・実行するか
     #[serde(default = "default_true")]
     pub auto_apply: bool,
-    /// 承認ポリシー: "auto_safe" | "non_interactive" | "prompt" | "deny" | "allow_all"
+    /// 承認モード（すべてホワイトリスト上限内で動作）:
+    /// "auto_safe" | "non_interactive" | "prompt" | "deny"
     #[serde(default = "default_approval_policy")]
     pub approval_policy: String,
     /// `run_shell` の既定タイムアウト秒数（`cargo build` 等を考慮して既定 300 秒）
@@ -71,18 +73,23 @@ pub struct AgentConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GuardrailsConfig {
+    /// 第3段階（即時ブロック）に追加する禁止パターン（バイナリ内蔵禁止リストと合算）
     #[serde(default)]
     pub denied_commands: Vec<String>,
-    /// 人の承認なしで自動実行を許可する安全なコマンドプレフィックス一覧
+    /// 第1段階（人手不要で自動実行）のホワイトリスト（バイナリ内蔵 `BUILTIN_AUTO_WHITELIST` との積集合で制限）
     #[serde(default = "default_allowed_commands")]
     pub allowed_commands: Vec<String>,
-    /// 書き込みを常に禁止するワークスペース相対パス（`.git`, `.env`, `data` 等）
+    /// 第2段階（`[y/N]` 手動承認で実行可能）のホワイトリスト（バイナリ内蔵 `BUILTIN_PROMPT_WHITELIST` との積集合で制限）
+    #[serde(default = "default_prompt_commands")]
+    pub prompt_commands: Vec<String>,
+    /// 書き込みを常にブロックする追加パス（バイナリ内蔵の中枢保護パスと合算）
     #[serde(default = "default_denied_paths")]
     pub denied_paths: Vec<String>,
-    /// 上書き前に人の `[y/N]` 承認を要求するワークスペース相対パス
+    /// 上書き前に `[y/N]` 承認を要求するパス
     #[serde(default = "default_protected_paths")]
     pub protected_paths: Vec<String>,
-    /// エージェント自身のコアコード（`src/`, `Cargo.toml`, `prompts/` 等）の上書き時に承認を要求するか
+    /// 後方互換用フィールド（値に関わらずバイナリ内蔵のエージェント中枢保護は常時強制される）
+    #[allow(dead_code)]
     #[serde(default = "default_true")]
     pub protect_agent_core: bool,
     #[serde(default)]
@@ -94,6 +101,7 @@ impl Default for GuardrailsConfig {
         Self {
             denied_commands: Vec::new(),
             allowed_commands: default_allowed_commands(),
+            prompt_commands: default_prompt_commands(),
             denied_paths: default_denied_paths(),
             protected_paths: default_protected_paths(),
             protect_agent_core: true,
@@ -173,17 +181,41 @@ fn default_allowed_commands() -> Vec<String> {
     .map(String::from)
     .collect()
 }
+fn default_prompt_commands() -> Vec<String> {
+    [
+        "cargo add",
+        "cargo remove",
+        "cargo update",
+        "cargo clean",
+        "cargo new",
+        "cargo init",
+        "cargo tree",
+        "rustc",
+        "rustfmt",
+        "git add",
+        "git commit",
+        "git switch",
+        "git checkout",
+        "git restore",
+        "git stash",
+        "mkdir",
+        "dir",
+        "ls",
+        "type",
+        "cat",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
 fn default_denied_paths() -> Vec<String> {
-    [".git", ".env", "data"]
+    [".git", ".env", ".cargo", "data"]
         .into_iter()
         .map(String::from)
         .collect()
 }
 fn default_protected_paths() -> Vec<String> {
-    ["config.toml", "config.toml.example"]
-        .into_iter()
-        .map(String::from)
-        .collect()
+    ["readme.md"].into_iter().map(String::from).collect()
 }
 fn default_stream_idle_timeout_secs() -> u64 {
     604_800
@@ -275,9 +307,9 @@ impl AppConfig {
         ensure!(
             matches!(
                 pol.as_str(),
-                "auto_safe" | "non_interactive" | "prompt" | "deny" | "allow_all"
+                "auto_safe" | "non_interactive" | "prompt" | "deny"
             ),
-            "agent.approval_policy must be one of: auto_safe, non_interactive, prompt, deny, allow_all"
+            "agent.approval_policy must be one of: auto_safe, non_interactive, prompt, deny"
         );
         Ok(())
     }

@@ -94,7 +94,7 @@ pub fn exec_write_file(
     args: Value,
 ) -> Result<String> {
     let parsed: WriteArgs = serde_json::from_value(args).context("invalid write_file arguments")?;
-    let (path, decision) = policy.evaluate_write_path(&parsed.path)?;
+    let (path, decision) = policy.evaluate_write(&parsed.path, &parsed.content)?;
     confirm_write_decision(approval_mode, &parsed.path, &decision)?;
 
     if let Some(parent) = path.parent() {

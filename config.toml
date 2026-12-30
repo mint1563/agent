@@ -42,6 +42,28 @@ allowed_commands = [
 denied_paths = [".git", ".env", "data"]
 protected_paths = ["config.toml", "config.toml.example"]
 protect_agent_core = true
+prompt_commands = [
+    "cargo add",
+    "cargo remove",
+    "cargo update",
+    "cargo clean",
+    "cargo new",
+    "cargo init",
+    "cargo tree",
+    "rustc",
+    "rustfmt",
+    "git add",
+    "git commit",
+    "git switch",
+    "git checkout",
+    "git restore",
+    "git stash",
+    "mkdir",
+    "dir",
+    "ls",
+    "type",
+    "cat",
+]
 
 [storage]
 db_path = "./data/agent.sqlite"

@@ -12,7 +12,7 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use config::AppConfig;
 use guardrails::approval::ApprovalMode;
-use guardrails::policy::PolicyEngine;
+use guardrails::policy::{CommandDecision, PolicyEngine, WriteDecision};
 use ollama::client::OllamaClient;
 use std::path::{Path, PathBuf};
 use storage::audit::AuditLogger;
@@ -35,6 +35,15 @@ struct Cli {
 enum Commands {
     /// List locally available Ollama models
     Models,
+    /// Inspect active 2-layer security seal & 3-tier command/file whitelist policy
+    Policy {
+        /// Dry-test how a shell command is classified across the 3 tiers without executing it
+        #[arg(long)]
+        check: Option<String>,
+        /// Dry-test how a file write target path is classified across the 3 tiers
+        #[arg(long)]
+        check_write: Option<String>,
+    },
     /// Run the agent on a new task, or resume an existing run with `--resume`
     Run {
         /// Task instruction (optional when `--resume` is specified)
@@ -42,16 +51,16 @@ enum Commands {
         /// Resume an interrupted/failed run (`latest` or a specific `run-...` ID), or continue from a completed run
         #[arg(long)]
         resume: Option<String>,
-        /// Explicitly allow shell commands according to policy (kept for backward compatibility)
+        /// Explicitly allow whitelisted shell commands (kept for backward compatibility)
         #[arg(long, default_value_t = false)]
         allow_shell: bool,
         /// Block all shell command executions for this run
         #[arg(long, default_value_t = false)]
         deny_shell: bool,
-        /// Prompt [y/N] before every shell command even if listed in allowed_commands
+        /// Prompt [y/N] before every whitelisted shell command (even Tier-1 commands)
         #[arg(long, default_value_t = false)]
         prompt_all: bool,
-        /// Unattended mode: auto-run safe workspace edits & allowed_commands, auto-deny anything requiring [y/N]
+        /// Unattended mode: auto-run Tier-1 safe actions, auto-skip Tier-2 [y/N] actions, block Tier-3
         #[arg(long, default_value_t = false)]
         non_interactive: bool,
         #[arg(long, default_value_t = false)]
@@ -219,13 +228,6 @@ fn resolve_approval_mode(
                 ApprovalMode::DenyShell
             }
         }
-        "allow_all" => {
-            if cfg.agent.require_shell_approval && !allow_shell {
-                ApprovalMode::AutoSafe
-            } else {
-                ApprovalMode::AllowAll
-            }
-        }
         _ => ApprovalMode::AutoSafe,
     }
 }
@@ -243,6 +245,7 @@ fn build_policy_engine(cfg: &AppConfig, config_path: &Path) -> Result<PolicyEngi
     PolicyEngine::with_agent_home(
         &cfg.agent.workspace_dir,
         Some(agent_home.as_path()),
+        Some(config_path),
         &cfg.guardrails,
     )
 }
@@ -257,6 +260,13 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let cfg = AppConfig::load(&cli.config)?;
+
+    if let Commands::Policy { check, check_write } = &cli.command {
+        let policy = build_policy_engine(&cfg, &cli.config)?;
+        print_policy_inspection(&policy, check.as_deref(), check_write.as_deref())?;
+        return Ok(());
+    }
+
     let client = OllamaClient::with_stream_idle_timeout(
         &cfg.ollama.base_url,
         cfg.ollama.timeout_secs,
@@ -270,6 +280,7 @@ async fn main() -> Result<()> {
                 println!("{m}");
             }
         }
+        Commands::Policy { .. } => unreachable!(),
         Commands::Run {
             task,
             resume,
@@ -507,6 +518,94 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn print_policy_inspection(
+    policy: &PolicyEngine,
+    check_cmd: Option<&str>,
+    check_write: Option<&str>,
+) -> Result<()> {
+    policy.verify_config_seal()?;
+    let sum = policy.summary();
+
+    if check_cmd.is_none() && check_write.is_none() {
+        println!("=== Dual-Layer Security & 3-Tier Whitelist Policy ===");
+        println!("Workspace Root : {}", sum.workspace_root);
+        if let (Some(p), Some(h)) = (&sum.sealed_config_path, &sum.sealed_config_sha256) {
+            println!("Layer-1 Config Seal : {p} (sha256={h})");
+        }
+        println!(
+            "Layer-1 Immutable Write-Locked Roots ({} items):",
+            sum.immutable_locked_paths.len()
+        );
+        for item in &sum.immutable_locked_paths {
+            println!("  - {item}");
+        }
+        println!(
+            "\nLayer-2 Effective Tier-1 Auto-Approved Whitelist ({} rules):",
+            sum.tier1_auto_commands.len()
+        );
+        println!("  {}", sum.tier1_auto_commands.join(", "));
+        println!(
+            "\nLayer-2 Effective Tier-2 Manual-Approval [y/N] Whitelist ({} rules):",
+            sum.tier2_prompt_commands.len()
+        );
+        println!("  {}", sum.tier2_prompt_commands.join(", "));
+        println!(
+            "\nTier-3 Immediate Block : All non-whitelisted commands (default-deny), hard denylist, shell operators (| > < ; $ % `), and outside-workspace paths."
+        );
+        if !sum.rejected_config_commands.is_empty() {
+            println!("\n[Layer-2 Ceiling Warnings — Ignored/Demoted config.toml entries]:");
+            for r in &sum.rejected_config_commands {
+                println!("  ! {r}");
+            }
+        }
+    }
+
+    if let Some(cmd) = check_cmd {
+        match policy.evaluate_command(cmd) {
+            CommandDecision::AutoApproved { matched_rules } => {
+                println!(
+                    "[Command Check] `{cmd}`\n  -> TIER 1: AUTO-APPROVED (whitelist: {})",
+                    matched_rules.join(", ")
+                );
+            }
+            CommandDecision::NeedsApproval {
+                reason,
+                matched_rules,
+            } => {
+                println!(
+                    "[Command Check] `{cmd}`\n  -> TIER 2: MANUAL APPROVAL [y/N] ({reason}; whitelist: {})",
+                    matched_rules.join(", ")
+                );
+            }
+            CommandDecision::Denied(reason) => {
+                println!("[Command Check] `{cmd}`\n  -> TIER 3: BLOCKED IMMEDIATELY ({reason})");
+            }
+        }
+    }
+
+    if let Some(path) = check_write {
+        match policy.evaluate_write(path, "") {
+            Ok((resolved, WriteDecision::AutoApproved)) => {
+                println!(
+                    "[Write Check] `{path}` ({})\n  -> TIER 1: AUTO-APPROVED",
+                    resolved.display()
+                );
+            }
+            Ok((resolved, WriteDecision::NeedsApproval(reason))) => {
+                println!(
+                    "[Write Check] `{path}` ({})\n  -> TIER 2: MANUAL APPROVAL [y/N] ({reason})",
+                    resolved.display()
+                );
+            }
+            Err(err) => {
+                println!("[Write Check] `{path}`\n  -> TIER 3: BLOCKED IMMEDIATELY ({err})");
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn maybe_run_auto_prune(cfg: &AppConfig) {
     if !cfg.storage.auto_prune {
         return;
@@ -724,7 +823,7 @@ async fn run_with_meta(
             .collect();
 
         for retry_idx in 1..=auto_fix_retries {
-            // ポリシー拒否やユーザーの [y/N] 拒否（applied=false）がある場合は自動リトライしない
+            // ポリシー拒否（Tier-3）やユーザーの [y/N] 拒否（applied=false）がある場合は自動リトライしない
             let has_blocked_or_rejected = latest_proposals
                 .iter()
                 .any(|p| !p.applied && p.status == "failed");
@@ -883,7 +982,7 @@ async fn execute_single_council_attempt(
 
     if apply && !meta.proposals.is_empty() {
         println!("\n------------------------------------------------------------");
-        println!("[Auto-Applying Safe Proposals]");
+        println!("[Applying Proposals via 3-Tier Whitelist Guardrails]");
         println!("------------------------------------------------------------");
         let lines = store
             .apply_run_proposals(meta, policy, registry, Some(audit), false)
