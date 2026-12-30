@@ -5,8 +5,8 @@ timeout_secs = 604800
 stream_idle_timeout_secs = 604800
 temperature = 0.2
 num_ctx = 8192
-num_predict = 1536
-repeat_penalty = 1.18
+num_predict = 4096
+repeat_penalty = 1.10
 repeat_last_n = 256
 top_p = 0.9
 
