@@ -68,6 +68,18 @@ pub struct GuardrailsConfig {
 pub struct StorageConfig {
     pub db_path: PathBuf,
     pub audit_log_path: PathBuf,
+    #[serde(default = "default_keep_runs")]
+    pub keep_runs: usize,
+    #[serde(default = "default_max_run_age_days")]
+    pub max_run_age_days: u64,
+    #[serde(default = "default_keep_backups")]
+    pub keep_backups: usize,
+    #[serde(default = "default_max_backup_age_days")]
+    pub max_backup_age_days: u64,
+    #[serde(default = "default_protect_unapplied_runs")]
+    pub protect_unapplied_runs: bool,
+    #[serde(default)]
+    pub auto_prune: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -122,6 +134,21 @@ fn default_executor_prompt_path() -> PathBuf {
 }
 fn default_max_context_messages() -> usize {
     32
+}
+fn default_keep_runs() -> usize {
+    50
+}
+fn default_max_run_age_days() -> u64 {
+    30
+}
+fn default_keep_backups() -> usize {
+    10
+}
+fn default_max_backup_age_days() -> u64 {
+    30
+}
+fn default_protect_unapplied_runs() -> bool {
+    true
 }
 
 impl AppConfig {

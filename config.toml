@@ -23,6 +23,12 @@ mask_env_patterns = ["API_KEY", "SECRET", "TOKEN", "PASSWORD"]
 [storage]
 db_path = "./data/agent.sqlite"
 audit_log_path = "./data/audit.jsonl"
+keep_runs = 50
+max_run_age_days = 30
+keep_backups = 10
+max_backup_age_days = 30
+protect_unapplied_runs = true
+auto_prune = false
 
 [council]
 enabled = true

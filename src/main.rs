@@ -7,7 +7,8 @@ mod tools;
 
 use agent::council::{self, CouncilConfig};
 use agent::loop_runner::AgentRunner;
-use anyhow::Result;
+use agent::prompt::default_system_prompt;
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use config::AppConfig;
 use guardrails::approval::ApprovalMode;
@@ -15,7 +16,8 @@ use guardrails::policy::PolicyEngine;
 use ollama::client::OllamaClient;
 use std::path::{Path, PathBuf};
 use storage::audit::AuditLogger;
-use storage::run_store::{self, RunStore};
+use storage::retention::{self, PruneOptions};
+use storage::run_store::{self, RunListEntry, RunStore};
 use tools::registry::ToolRegistry;
 use tracing_subscriber::EnvFilter;
 
@@ -33,9 +35,13 @@ struct Cli {
 enum Commands {
     /// List locally available Ollama models
     Models,
-    /// Run the agent on a task
+    /// Run the agent on a new task, or resume an existing run with `--resume`
     Run {
-        task: String,
+        /// Task instruction (optional when `--resume` is specified)
+        task: Option<String>,
+        /// Resume an interrupted/failed run (`latest` or a specific `run-...` ID), or continue from a completed run
+        #[arg(long)]
+        resume: Option<String>,
         #[arg(long, default_value_t = false)]
         allow_shell: bool,
         #[arg(long, default_value_t = false)]
@@ -49,7 +55,21 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         no_stream: bool,
     },
-    /// Inspect, diff, apply, or rollback saved runs and legacy council logs
+    /// Shorthand to resume an interrupted/failed run (`latest` resumable run by default)
+    Resume {
+        #[arg(default_value = "latest")]
+        id: String,
+        /// Optional extra instruction to append when resuming
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long, default_value_t = false)]
+        allow_shell: bool,
+        #[arg(long, default_value_t = false)]
+        apply: bool,
+        #[arg(long, default_value_t = false)]
+        no_stream: bool,
+    },
+    /// Inspect, search, diff, apply, rollback, or prune saved runs via SQLite index & run store
     Logs {
         #[command(subcommand)]
         action: LogCommands,
@@ -58,8 +78,22 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum LogCommands {
-    /// List saved runs and legacy meetings (newest first)
-    List,
+    /// List saved runs from SQLite index (newest first)
+    List {
+        /// Filter by status (`completed`, `failed`, `running`, `legacy`)
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
+    /// Search runs across tasks, target files, commands, and turn previews via SQLite
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show SQLite index statistics (`./data/agent.sqlite`)
+    Stats,
     /// Show a run summary / meeting log in Markdown (`latest` supported)
     Show {
         #[arg(default_value = "latest")]
@@ -86,6 +120,43 @@ enum LogCommands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
+    /// Preview or delete old runs and backups based on retention policy (dry-run by default)
+    Prune {
+        /// Actually remove candidate directories and compact SQLite (omit for dry-run preview)
+        #[arg(long, default_value_t = false)]
+        execute: bool,
+        /// Override max run generations to keep (0 = unlimited)
+        #[arg(long)]
+        keep_runs: Option<usize>,
+        /// Override max age in days for runs and backups (0 = unlimited)
+        #[arg(long)]
+        max_age_days: Option<u64>,
+        /// Override max backup folders to keep (0 = unlimited)
+        #[arg(long)]
+        keep_backups: Option<usize>,
+        /// Also allow pruning runs with unapplied proposals
+        #[arg(long, default_value_t = false)]
+        include_unapplied: bool,
+        /// Also allow pruning the latest failed resumable run
+        #[arg(long, default_value_t = false)]
+        include_failed: bool,
+        /// Also apply retention policy to legacy `data/meetings/` logs
+        #[arg(long, default_value_t = false)]
+        include_legacy: bool,
+        /// Skip SQLite VACUUM after pruning
+        #[arg(long, default_value_t = false)]
+        no_vacuum: bool,
+    },
+}
+
+struct RunInvocation {
+    task: Option<String>,
+    resume_target: Option<String>,
+    allow_shell: bool,
+    council: bool,
+    no_council: bool,
+    apply: bool,
+    no_stream: bool,
 }
 
 fn resolve_approval_mode(require_shell_approval: bool, allow_shell: bool) -> ApprovalMode {
@@ -122,198 +193,512 @@ async fn main() -> Result<()> {
         }
         Commands::Run {
             task,
+            resume,
             allow_shell,
             council,
             no_council,
             apply,
             no_stream,
         } => {
-            let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
-            let approval = resolve_approval_mode(cfg.agent.require_shell_approval, allow_shell);
-            let registry = ToolRegistry::new(policy.clone(), approval);
-            let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
-            let store = RunStore::new(&cfg.storage.db_path)?;
-            let stream = !no_stream;
-            let use_council = !no_council && (council || cfg.council.enabled);
-
-            if use_council {
-                let workspace_ctx = build_workspace_context(&policy, &task);
-                let c_cfg = CouncilConfig {
-                    rounds: cfg.council.rounds,
-                    planner_model: cfg
-                        .council
-                        .planner_model
-                        .clone()
-                        .unwrap_or_else(|| cfg.ollama.model.clone()),
-                    reviewer_model: cfg
-                        .council
-                        .reviewer_model
-                        .clone()
-                        .unwrap_or_else(|| cfg.ollama.model.clone()),
-                    executor_model: cfg
-                        .council
-                        .executor_model
-                        .clone()
-                        .unwrap_or_else(|| cfg.ollama.model.clone()),
-                    options: cfg.ollama.model_options(),
-                    stream,
-                    planner_prompt: council::load_prompt_or_default(
-                        &cfg.council.planner_prompt_path,
-                        "You are a concise planner.",
-                    ),
-                    reviewer_prompt: council::load_prompt_or_default(
-                        &cfg.council.reviewer_prompt_path,
-                        "Review the plan. Start with APPROVED if good.",
-                    ),
-                    executor_prompt: council::load_prompt_or_default(
-                        &cfg.council.executor_prompt_path,
-                        "Summarize the final answer in Japanese.",
-                    ),
-                };
-
-                let mut meta =
-                    store.create_run("council", &policy.workspace_root_display(), &task)?;
-
-                let final_summary = match council::run_council_streaming(
-                    &client,
-                    &c_cfg,
-                    &workspace_ctx,
-                    &task,
-                    &store,
-                    &mut meta,
-                )
-                .await
+            execute_run_or_resume(
+                &cfg,
+                &client,
+                RunInvocation {
+                    task,
+                    resume_target: resume,
+                    allow_shell,
+                    council,
+                    no_council,
+                    apply,
+                    no_stream,
+                },
+            )
+            .await?;
+            maybe_run_auto_prune(&cfg);
+        }
+        Commands::Resume {
+            id,
+            note,
+            allow_shell,
+            apply,
+            no_stream,
+        } => {
+            execute_run_or_resume(
+                &cfg,
+                &client,
+                RunInvocation {
+                    task: note,
+                    resume_target: Some(id),
+                    allow_shell,
+                    council: false,
+                    no_council: false,
+                    apply,
+                    no_stream,
+                },
+            )
+            .await?;
+            maybe_run_auto_prune(&cfg);
+        }
+        Commands::Logs { action } => match action {
+            LogCommands::Prune {
+                execute,
+                keep_runs,
+                max_age_days,
+                keep_backups,
+                include_unapplied,
+                include_failed,
+                include_legacy,
+                no_vacuum,
+            } => {
+                // SQLite 同期を先に済ませて接続を閉じておく（Windows での VACUUM ロック回避）
                 {
-                    Ok(summary) => summary,
-                    Err(err) => {
-                        let saved_dir = store.fail_run(&mut meta, &format!("{err:#}"))?;
-                        eprintln!(
-                            "\n[partial run log saved (status=failed): {}]",
-                            saved_dir.display()
-                        );
-                        return Err(err);
-                    }
-                };
-
-                let raw_proposals = run_store::extract_raw_proposals(&final_summary);
-                store.stage_proposals(&mut meta, &policy, raw_proposals)?;
-
-                if apply && !meta.proposals.is_empty() {
-                    println!("\n------------------------------------------------------------");
-                    println!("[Applied Proposals]");
-                    println!("------------------------------------------------------------");
-                    let lines = store
-                        .apply_run_proposals(&mut meta, &policy, &registry, Some(&audit), false)
-                        .await?;
-                    for line in lines {
-                        println!("- {line}");
-                    }
+                    let _ = RunStore::new(&cfg.storage.db_path)?;
                 }
 
-                let saved_dir = store.complete_run(&mut meta, final_summary)?;
+                let mut opts = PruneOptions::from_storage_config(&cfg.storage);
+                if let Some(kr) = keep_runs {
+                    opts.keep_runs = kr;
+                }
+                if let Some(days) = max_age_days {
+                    opts.max_run_age_days = days;
+                    opts.max_backup_age_days = days;
+                }
+                if let Some(kb) = keep_backups {
+                    opts.keep_backups = kb;
+                }
+                if include_unapplied {
+                    opts.protect_unapplied_runs = false;
+                }
+                if include_failed {
+                    opts.include_failed = true;
+                }
+                if include_legacy {
+                    opts.include_legacy = true;
+                }
+                if no_vacuum {
+                    opts.vacuum = false;
+                }
 
-                println!("\n============================================================");
-                println!("[run log saved: {}]", saved_dir.display());
-                if !meta.proposals.is_empty() && !apply {
+                let plan = retention::build_prune_plan(&cfg.storage, &opts)?;
+                print!("{}", retention::render_prune_plan(&plan, &opts, execute));
+
+                if execute && !plan.candidates.is_empty() {
+                    let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
+                    let summary =
+                        retention::execute_prune(&plan, &cfg.storage, opts.vacuum, Some(&audit))?;
                     println!(
-                        "[{}件の未適用提案があります]\n  ログ確認: `cargo run -- logs show {}`\n  差分確認: `cargo run -- logs diff {}`\n  提案適用: `cargo run -- logs apply {}`",
-                        meta.proposals.len(),
-                        meta.id,
-                        meta.id,
-                        meta.id
+                        "\n[Prune Completed] runs_removed={}, backups_removed={}, legacy_removed={}, orphan_tasks_cleaned={}, vacuumed={}, freed={}",
+                        summary.removed_runs,
+                        summary.removed_backups,
+                        summary.removed_legacy,
+                        summary.orphan_tasks_removed,
+                        summary.vacuumed,
+                        retention::format_bytes(summary.freed_bytes)
                     );
                 }
-                println!("============================================================");
-            } else {
-                let mut meta =
-                    store.create_run("agent_loop", &policy.workspace_root_display(), &task)?;
-                let runner = AgentRunner::new(cfg, client, registry);
-                match runner
-                    .run(&task, stream, &store, &mut meta, Some(&audit))
-                    .await
-                {
-                    Ok(final_text) => {
-                        let saved_dir = store.complete_run(&mut meta, final_text)?;
-                        println!("\n============================================================");
-                        println!("[run log saved: {}]", saved_dir.display());
-                        println!("============================================================");
-                    }
-                    Err(err) => {
-                        let saved_dir = store.fail_run(&mut meta, &format!("{err:#}"))?;
-                        eprintln!(
-                            "\n[partial run log saved (status=failed): {}]",
-                            saved_dir.display()
-                        );
-                        return Err(err);
-                    }
-                }
             }
-        }
-        Commands::Logs { action } => {
-            let store = RunStore::new(&cfg.storage.db_path)?;
-            match action {
-                LogCommands::List => {
-                    let entries = store.list_entries()?;
-                    if entries.is_empty() {
-                        println!("保存されている実行ログはまだありません。");
-                    } else {
-                        for e in entries {
-                            let task_preview: String =
-                                e.task.replace('\n', " ").chars().take(48).collect();
-                            println!(
-                                "{:<20} [{:<9} | {:<10}] turns={:<2} proposals={}/{}  {}",
-                                e.id,
-                                e.status,
-                                e.mode,
-                                e.turn_count,
-                                e.proposal_applied,
-                                e.proposal_total,
-                                task_preview
-                            );
+            other_action => {
+                let store = RunStore::new(&cfg.storage.db_path)?;
+                match other_action {
+                    LogCommands::List { status, limit } => {
+                        let entries = store.list_entries(status.as_deref(), limit)?;
+                        if entries.is_empty() {
+                            println!("条件に一致する実行ログはありません。");
+                        } else {
+                            print_run_entries(&entries);
                         }
                     }
-                }
-                LogCommands::Show { id } => {
-                    println!("{}", store.load_markdown(&id)?);
-                }
-                LogCommands::Diff { id } => {
-                    let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
-                    print!("{}", store.render_diffs(&id, &policy)?);
-                }
-                LogCommands::Apply {
-                    id,
-                    allow_shell,
-                    force,
-                } => {
-                    let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
-                    let approval =
-                        resolve_approval_mode(cfg.agent.require_shell_approval, allow_shell);
-                    let registry = ToolRegistry::new(policy.clone(), approval);
-                    let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
+                    LogCommands::Search { query, limit } => {
+                        let entries = store.search_entries(&query, limit)?;
+                        if entries.is_empty() {
+                            println!("`{query}` に一致する実行ログは見つかりませんでした。");
+                        } else {
+                            println!("[SQLite Search: `{query}` ({} hits)]", entries.len());
+                            print_run_entries(&entries);
+                        }
+                    }
+                    LogCommands::Stats => {
+                        let s = store.db_stats()?;
+                        println!("SQLite Index : {}", s.db_path);
+                        println!("Tasks        : {}", s.tasks_total);
+                        println!(
+                            "Runs         : {} (completed={}, failed={}, running={}, legacy={})",
+                            s.runs_total,
+                            s.runs_completed,
+                            s.runs_failed,
+                            s.runs_running,
+                            s.runs_legacy
+                        );
+                        println!("Steps/Turns  : {}", s.steps_total);
+                        println!(
+                            "Proposals    : {}/{} applied",
+                            s.proposals_applied, s.proposals_total
+                        );
+                        println!("Artifacts    : {}", s.artifacts_total);
+                    }
+                    LogCommands::Show { id } => {
+                        println!("{}", store.load_markdown(&id)?);
+                    }
+                    LogCommands::Diff { id } => {
+                        let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
+                        print!("{}", store.render_diffs(&id, &policy)?);
+                    }
+                    LogCommands::Apply {
+                        id,
+                        allow_shell,
+                        force,
+                    } => {
+                        let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
+                        let approval =
+                            resolve_approval_mode(cfg.agent.require_shell_approval, allow_shell);
+                        let registry = ToolRegistry::new(policy.clone(), approval);
+                        let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
 
-                    let outcome = store
-                        .apply_by_id(&id, &policy, &registry, Some(&audit), force)
-                        .await?;
-                    for line in &outcome.lines {
-                        println!("{line}");
+                        let outcome = store
+                            .apply_by_id(&id, &policy, &registry, Some(&audit), force)
+                            .await?;
+                        for line in &outcome.lines {
+                            println!("{line}");
+                        }
+                        println!("[updated run log: {}]", outcome.saved_dir.display());
                     }
-                    println!("[updated run log: {}]", outcome.saved_dir.display());
-                }
-                LogCommands::Rollback { id, force } => {
-                    let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
-                    let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
-                    let (saved_dir, lines) =
-                        store.rollback_by_id(&id, &policy, Some(&audit), force)?;
-                    for line in &lines {
-                        println!("{line}");
+                    LogCommands::Rollback { id, force } => {
+                        let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
+                        let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
+                        let (saved_dir, lines) =
+                            store.rollback_by_id(&id, &policy, Some(&audit), force)?;
+                        for line in &lines {
+                            println!("{line}");
+                        }
+                        println!("[updated run log: {}]", saved_dir.display());
                     }
-                    println!("[updated run log: {}]", saved_dir.display());
+                    LogCommands::Prune { .. } => unreachable!(),
                 }
+            }
+        },
+    }
+
+    Ok(())
+}
+
+fn maybe_run_auto_prune(cfg: &AppConfig) {
+    if !cfg.storage.auto_prune {
+        return;
+    }
+    let opts = PruneOptions::from_storage_config(&cfg.storage);
+    if let Ok(plan) = retention::build_prune_plan(&cfg.storage, &opts) {
+        if !plan.candidates.is_empty() {
+            let audit = AuditLogger::new(&cfg.storage.audit_log_path).ok();
+            if let Ok(summary) =
+                retention::execute_prune(&plan, &cfg.storage, opts.vacuum, audit.as_ref())
+            {
+                println!(
+                    "[Auto-Prune] removed runs={}, backups={}, freed={}",
+                    summary.removed_runs,
+                    summary.removed_backups,
+                    retention::format_bytes(summary.freed_bytes)
+                );
+            }
+        }
+    }
+}
+
+fn print_run_entries(entries: &[RunListEntry]) {
+    for e in entries {
+        let task_preview: String = e.task.replace('\n', " ").chars().take(44).collect();
+        let resume_tag = if e.resume_count > 0 {
+            format!(" r={}", e.resume_count)
+        } else {
+            String::new()
+        };
+        println!(
+            "{:<20} [{:<9} | {:<10}] turns={:<2} proposals={}/{}{}  {}",
+            e.id,
+            e.status,
+            e.mode,
+            e.turn_count,
+            e.proposal_applied,
+            e.proposal_total,
+            resume_tag,
+            task_preview
+        );
+    }
+}
+
+async fn execute_run_or_resume(
+    cfg: &AppConfig,
+    client: &OllamaClient,
+    inv: RunInvocation,
+) -> Result<()> {
+    let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
+    let approval = resolve_approval_mode(cfg.agent.require_shell_approval, inv.allow_shell);
+    let registry = ToolRegistry::new(policy.clone(), approval);
+    let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
+    let store = RunStore::new(&cfg.storage.db_path)?;
+    let stream = !inv.no_stream;
+
+    if let Some(target_arg) = inv.resume_target.as_deref() {
+        let target_id = store.resolve_resume_target(target_arg)?;
+        let mut target_meta = store.load_meta(&target_id)?;
+
+        if target_meta.status == "completed" {
+            let Some(followup_task) = inv.task.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            else {
+                bail!(
+                    "{} は既に完了しています (status=completed)。\n  未適用の提案を反映する場合: `cargo run -- logs apply {}`\n  結果を引き継いで追加指示を出す場合: `cargo run -- run --resume {} \"追加の指示\"`",
+                    target_meta.id,
+                    target_meta.id,
+                    target_meta.id
+                );
+            };
+
+            let use_council = if inv.no_council {
+                false
+            } else if inv.council {
+                true
+            } else {
+                target_meta.mode == "council"
+            };
+
+            let prev_summary: String = target_meta.final_summary.chars().take(1500).collect();
+            let combined_task = if prev_summary.trim().is_empty() {
+                followup_task.to_string()
+            } else {
+                format!(
+                    "{followup_task}\n\n[前回ラン ({}) の要約]:\n{prev_summary}",
+                    target_meta.id
+                )
+            };
+
+            let mode_str = if use_council { "council" } else { "agent_loop" };
+            let mut child_meta = store.create_run_with_parent(
+                mode_str,
+                &policy.workspace_root_display(),
+                &combined_task,
+                Some(&target_meta.task_id),
+                Some(&target_meta.id),
+            )?;
+
+            return run_with_meta(
+                cfg,
+                client,
+                &policy,
+                registry,
+                &audit,
+                &store,
+                &mut child_meta,
+                use_council,
+                inv.apply,
+                stream,
+                false,
+                None,
+            )
+            .await;
+        }
+
+        let extra_note = inv.task.as_deref();
+        store.prepare_in_place_resume(&mut target_meta, extra_note)?;
+        let use_council = target_meta.mode == "council";
+
+        return run_with_meta(
+            cfg,
+            client,
+            &policy,
+            registry,
+            &audit,
+            &store,
+            &mut target_meta,
+            use_council,
+            inv.apply,
+            stream,
+            true,
+            extra_note,
+        )
+        .await;
+    }
+
+    let Some(task) = inv.task.filter(|s| !s.trim().is_empty()) else {
+        bail!(
+            "タスク文字列を指定するか、`--resume <RUN_ID|latest>`（または `cargo run -- resume`）を指定してください。"
+        );
+    };
+
+    let use_council = !inv.no_council && (inv.council || cfg.council.enabled);
+    let mode_str = if use_council { "council" } else { "agent_loop" };
+    let mut meta = store.create_run(mode_str, &policy.workspace_root_display(), &task)?;
+
+    run_with_meta(
+        cfg,
+        client,
+        &policy,
+        registry,
+        &audit,
+        &store,
+        &mut meta,
+        use_council,
+        inv.apply,
+        stream,
+        false,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_with_meta(
+    cfg: &AppConfig,
+    client: &OllamaClient,
+    policy: &PolicyEngine,
+    registry: ToolRegistry,
+    audit: &AuditLogger,
+    store: &RunStore,
+    meta: &mut run_store::RunMeta,
+    use_council: bool,
+    apply: bool,
+    stream: bool,
+    in_place_resume: bool,
+    extra_note: Option<&str>,
+) -> Result<()> {
+    let task = meta.task.clone();
+
+    if use_council {
+        let workspace_ctx = build_workspace_context(policy, &task);
+        let c_cfg = build_council_config(cfg, stream);
+        let resume_cp = if in_place_resume {
+            Some(store.load_or_reconstruct_council_checkpoint(
+                meta,
+                &workspace_ctx,
+                c_cfg.rounds,
+            )?)
+        } else {
+            None
+        };
+
+        let final_summary = match council::run_council_streaming(
+            client,
+            &c_cfg,
+            &workspace_ctx,
+            &task,
+            store,
+            meta,
+            resume_cp,
+        )
+        .await
+        {
+            Ok(summary) => summary,
+            Err(err) => {
+                let saved_dir = store.fail_run(meta, &format!("{err:#}"))?;
+                eprintln!(
+                    "\n[partial run log & checkpoint saved (status=failed): {}]\n  再開コマンド: `cargo run -- resume {}`",
+                    saved_dir.display(),
+                    meta.id
+                );
+                return Err(err);
+            }
+        };
+
+        let raw_proposals = run_store::extract_raw_proposals(&final_summary);
+        store.stage_proposals(meta, policy, raw_proposals)?;
+
+        if apply && !meta.proposals.is_empty() {
+            println!("\n------------------------------------------------------------");
+            println!("[Applied Proposals]");
+            println!("------------------------------------------------------------");
+            let lines = store
+                .apply_run_proposals(meta, policy, &registry, Some(audit), false)
+                .await?;
+            for line in lines {
+                println!("- {line}");
+            }
+        }
+
+        let saved_dir = store.complete_run(meta, final_summary)?;
+
+        println!("\n============================================================");
+        println!("[run log saved: {}]", saved_dir.display());
+        if !meta.proposals.is_empty() && !apply {
+            println!(
+                "[{}件の未適用提案があります]\n  ログ確認: `cargo run -- logs show {}`\n  差分確認: `cargo run -- logs diff {}`\n  提案適用: `cargo run -- logs apply {}`",
+                meta.proposals.len(),
+                meta.id,
+                meta.id,
+                meta.id
+            );
+        }
+        println!("============================================================");
+    } else {
+        let resume_cp = if in_place_resume {
+            let workspace_str = cfg.agent.workspace_dir.display().to_string();
+            let sys_prompt = default_system_prompt(&workspace_str);
+            Some(store.load_or_reconstruct_agent_checkpoint(
+                meta,
+                &sys_prompt,
+                cfg.agent.max_steps,
+                extra_note,
+            )?)
+        } else {
+            None
+        };
+
+        let runner = AgentRunner::new(cfg.clone(), client.clone(), registry);
+        match runner
+            .run(&task, stream, store, meta, Some(audit), resume_cp)
+            .await
+        {
+            Ok(final_text) => {
+                let saved_dir = store.complete_run(meta, final_text)?;
+                println!("\n============================================================");
+                println!("[run log saved: {}]", saved_dir.display());
+                println!("============================================================");
+            }
+            Err(err) => {
+                let saved_dir = store.fail_run(meta, &format!("{err:#}"))?;
+                eprintln!(
+                    "\n[partial run log & checkpoint saved (status=failed): {}]\n  再開コマンド: `cargo run -- resume {}`",
+                    saved_dir.display(),
+                    meta.id
+                );
+                return Err(err);
             }
         }
     }
 
     Ok(())
+}
+
+fn build_council_config(cfg: &AppConfig, stream: bool) -> CouncilConfig {
+    CouncilConfig {
+        rounds: cfg.council.rounds,
+        planner_model: cfg
+            .council
+            .planner_model
+            .clone()
+            .unwrap_or_else(|| cfg.ollama.model.clone()),
+        reviewer_model: cfg
+            .council
+            .reviewer_model
+            .clone()
+            .unwrap_or_else(|| cfg.ollama.model.clone()),
+        executor_model: cfg
+            .council
+            .executor_model
+            .clone()
+            .unwrap_or_else(|| cfg.ollama.model.clone()),
+        options: cfg.ollama.model_options(),
+        stream,
+        planner_prompt: council::load_prompt_or_default(
+            &cfg.council.planner_prompt_path,
+            "You are a concise planner.",
+        ),
+        reviewer_prompt: council::load_prompt_or_default(
+            &cfg.council.reviewer_prompt_path,
+            "Review the plan. Start with APPROVED if good.",
+        ),
+        executor_prompt: council::load_prompt_or_default(
+            &cfg.council.executor_prompt_path,
+            "Summarize the final answer in Japanese.",
+        ),
+    }
 }
 
 fn build_workspace_context(policy: &PolicyEngine, task: &str) -> String {
@@ -344,7 +729,6 @@ fn build_workspace_context(policy: &PolicyEngine, task: &str) -> String {
         ctx.push_str(&format!("\nCargo.toml (head):\n{cargo}\n"));
     }
 
-    // タスク文字列で言及されている既存ファイル（最大3件・各150行まで）を添付
     let mut attached = 0usize;
     for rel in &files {
         if rel == "Cargo.toml" || attached >= 3 {
@@ -377,7 +761,7 @@ fn collect_workspace_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if matches!(name.as_str(), ".git" | "target" | "data")
+        if matches!(name.as_str(), ".git" | "target" | "data" | "old_update")
             || (name.starts_with("project_bundle") && name.ends_with(".txt"))
             || ((name.starts_with("apply_updates") || name.starts_with("apply_phase"))
                 && (name.ends_with(".sh") || name.ends_with(".ps1")))

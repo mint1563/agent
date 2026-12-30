@@ -4,11 +4,14 @@ use crate::config::AppConfig;
 use crate::ollama::client::OllamaClient;
 use crate::ollama::types::{ChatRequest, Message};
 use crate::storage::audit::AuditLogger;
+use crate::storage::checkpoint::{AgentLoopCheckpoint, RunCheckpoint};
 use crate::storage::run_store::{RunMeta, RunStore, TurnRecord};
 use crate::tools::registry::ToolRegistry;
 use anyhow::Result;
 use std::io::{self, Write};
 use tracing::{debug, warn};
+
+const ARTIFACT_OFFLOAD_THRESHOLD_BYTES: usize = 6000;
 
 pub struct AgentRunner {
     config: AppConfig,
@@ -32,32 +35,64 @@ impl AgentRunner {
         store: &RunStore,
         meta: &mut RunMeta,
         audit: Option<&AuditLogger>,
+        resume_cp: Option<AgentLoopCheckpoint>,
     ) -> Result<String> {
         let workspace_str = self.config.agent.workspace_dir.display().to_string();
-        let mut memory = ConversationMemory::new(
-            default_system_prompt(&workspace_str),
-            self.config.agent.max_context_messages,
-        );
+        let max_steps = self.config.agent.max_steps.max(1);
 
-        memory.push(Message {
-            role: "user".to_string(),
-            content: task.to_string(),
-            tool_calls: None,
-        });
+        let (mut memory, start_step, mut last_tool_signature, total_steps) = match resume_cp {
+            Some(cp) => {
+                let cap = cp.max_steps.max(max_steps);
+                let mem = ConversationMemory::from_messages(
+                    cp.messages,
+                    self.config.agent.max_context_messages,
+                );
+                (mem, cp.next_step.max(1), cp.last_tool_signature, cap)
+            }
+            None => {
+                let mut mem = ConversationMemory::new(
+                    default_system_prompt(&workspace_str),
+                    self.config.agent.max_context_messages,
+                );
+                mem.push(Message {
+                    role: "user".to_string(),
+                    content: task.to_string(),
+                    tool_calls: None,
+                });
+                let init_cp = AgentLoopCheckpoint {
+                    run_id: meta.id.clone(),
+                    task: task.to_string(),
+                    next_step: 1,
+                    max_steps,
+                    messages: mem.messages().to_vec(),
+                    last_tool_signature: None,
+                    completed: false,
+                    updated_at_unix_secs: RunStore::now_unix_secs(),
+                };
+                store.save_checkpoint(meta, &RunCheckpoint::AgentLoop(init_cp))?;
+                (mem, 1, None, max_steps)
+            }
+        };
 
         println!("\n============================================================");
-        println!(
-            "[Agent Run] {} (model={})",
-            meta.id, self.config.ollama.model
-        );
+        if start_step > 1 {
+            println!(
+                "[Agent Run Resumed] {} from step {}/{} (model={})",
+                meta.id, start_step, total_steps, self.config.ollama.model
+            );
+        } else {
+            println!(
+                "[Agent Run] {} (model={})",
+                meta.id, self.config.ollama.model
+            );
+        }
         println!("Task: {task}");
         println!("============================================================");
 
         let tools = self.registry.definitions();
         let options = self.config.ollama.model_options();
-        let mut last_tool_signature: Option<String> = None;
 
-        for step in 1..=self.config.agent.max_steps {
+        for step in start_step..=total_steps {
             let req = ChatRequest {
                 model: self.config.ollama.model.clone(),
                 messages: memory.messages().to_vec(),
@@ -69,8 +104,8 @@ impl AgentRunner {
             debug!(step, model = %self.config.ollama.model, "sending chat request");
             println!("\n------------------------------------------------------------");
             println!(
-                "[Step {step}/{}] Assistant ({})",
-                self.config.agent.max_steps, self.config.ollama.model
+                "[Step {step}/{total_steps}] Assistant ({})",
+                self.config.ollama.model
             );
             println!("------------------------------------------------------------");
             let _ = io::stdout().flush();
@@ -104,7 +139,10 @@ impl AgentRunner {
             let turn_content = if !msg.content.is_empty() {
                 msg.content.clone()
             } else if !tool_calls.is_empty() {
-                let names: Vec<&str> = tool_calls.iter().map(|c| c.function.name.as_str()).collect();
+                let names: Vec<&str> = tool_calls
+                    .iter()
+                    .map(|c| c.function.name.as_str())
+                    .collect();
                 format!("[tool_calls: {}]", names.join(", "))
             } else {
                 String::new()
@@ -128,6 +166,17 @@ impl AgentRunner {
             memory.push(msg.clone());
 
             if tool_calls.is_empty() {
+                let done_cp = AgentLoopCheckpoint {
+                    run_id: meta.id.clone(),
+                    task: task.to_string(),
+                    next_step: step + 1,
+                    max_steps: total_steps,
+                    messages: memory.messages().to_vec(),
+                    last_tool_signature,
+                    completed: true,
+                    updated_at_unix_secs: RunStore::now_unix_secs(),
+                };
+                store.save_checkpoint(meta, &RunCheckpoint::AgentLoop(done_cp))?;
                 return Ok(msg.content);
             }
 
@@ -169,6 +218,14 @@ impl AgentRunner {
                     println!("... ({total_lines} lines total)");
                 }
 
+                // 長大なツール出力は artifacts/ へ退避し、メモリには要約＋参照パスだけを残す
+                let memory_tool_content = if tool_output.len() > ARTIFACT_OFFLOAD_THRESHOLD_BYTES {
+                    let artifact_ref = store.save_artifact(meta, meta.turn_count + 1, name, &tool_output)?;
+                    summarize_for_memory(&tool_output, &artifact_ref)
+                } else {
+                    tool_output.clone()
+                };
+
                 store.append_turn(
                     meta,
                     TurnRecord {
@@ -180,23 +237,51 @@ impl AgentRunner {
                         prompt_eval_count: None,
                         eval_count: None,
                         truncated_by_repetition: false,
-                        content: tool_output.clone(),
+                        content: tool_output,
                     },
                 )?;
 
                 memory.push(Message {
                     role: "tool".to_string(),
-                    content: tool_output,
+                    content: memory_tool_content,
                     tool_calls: None,
                 });
             }
+
+            let step_cp = AgentLoopCheckpoint {
+                run_id: meta.id.clone(),
+                task: task.to_string(),
+                next_step: step + 1,
+                max_steps: total_steps,
+                messages: memory.messages().to_vec(),
+                last_tool_signature: last_tool_signature.clone(),
+                completed: false,
+                updated_at_unix_secs: RunStore::now_unix_secs(),
+            };
+            store.save_checkpoint(meta, &RunCheckpoint::AgentLoop(step_cp))?;
         }
 
-        let fallback = format!(
-            "Reached max_steps ({}) without a final text response.",
-            self.config.agent.max_steps
-        );
+        let fallback = format!("Reached max_steps ({total_steps}) without a final text response.");
         println!("\n{fallback}");
         Ok(fallback)
     }
+}
+
+fn summarize_for_memory(full_output: &str, artifact_ref: &str) -> String {
+    let lines: Vec<&str> = full_output.lines().collect();
+    let total = lines.len();
+    if total <= 45 {
+        let head: String = full_output.chars().take(4000).collect();
+        return format!(
+            "{head}\n...[truncated in context; full output ({} bytes) saved at `{artifact_ref}`]",
+            full_output.len()
+        );
+    }
+    let head = lines[..25].join("\n");
+    let tail = lines[total.saturating_sub(15)..].join("\n");
+    format!(
+        "{head}\n\n... [omitted {} middle lines; full output ({} bytes) saved at `{artifact_ref}`] ...\n\n{tail}",
+        total.saturating_sub(40),
+        full_output.len()
+    )
 }

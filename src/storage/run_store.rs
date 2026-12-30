@@ -1,8 +1,13 @@
 use super::audit::AuditLogger;
+use super::checkpoint::{
+    is_approved_feedback, AgentLoopCheckpoint, CouncilCheckpoint, RunCheckpoint,
+};
 use super::council_log::{ActionProposal, CouncilLogStore};
 use super::diff::unified_diff;
 use super::hash::{sha256_hex, sha256_str, short_hash};
+use super::sqlite_index::{DbStats, SqliteIndex};
 use crate::guardrails::policy::PolicyEngine;
+use crate::ollama::types::Message;
 use crate::tools::registry::ToolRegistry;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -63,6 +68,8 @@ pub struct ProposalRecord {
 pub struct RunMeta {
     pub schema_version: u32,
     pub id: String,
+    #[serde(default)]
+    pub task_id: String,
     pub mode: String,   // "council" | "agent_loop"
     pub status: String, // "running" | "completed" | "failed"
     pub created_at_unix_secs: u64,
@@ -70,6 +77,12 @@ pub struct RunMeta {
     pub workspace_root: String,
     pub task: String,
     pub turn_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_from_run_id: Option<String>,
+    #[serde(default)]
+    pub resume_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_rel_path: Option<String>,
     #[serde(default)]
     pub proposals: Vec<ProposalRecord>,
     #[serde(default)]
@@ -81,12 +94,12 @@ pub struct RunMeta {
 #[derive(Debug, Clone)]
 pub struct RunListEntry {
     pub id: String,
-    pub created_at_unix_secs: u64,
     pub mode: String,
     pub status: String,
     pub turn_count: usize,
     pub proposal_total: usize,
     pub proposal_applied: usize,
+    pub resume_count: usize,
     pub task: String,
 }
 
@@ -98,6 +111,7 @@ pub struct ApplyOutcome {
 pub struct RunStore {
     runs_dir: PathBuf,
     legacy: CouncilLogStore,
+    index: SqliteIndex,
 }
 
 impl RunStore {
@@ -110,7 +124,56 @@ impl RunStore {
         fs::create_dir_all(&runs_dir)
             .with_context(|| format!("failed to create runs dir: {}", runs_dir.display()))?;
         let legacy = CouncilLogStore::new(base_db_path)?;
-        Ok(Self { runs_dir, legacy })
+        let index = SqliteIndex::open(base_db_path)?;
+        let store = Self {
+            runs_dir,
+            legacy,
+            index,
+        };
+        store.sync_existing_filesystem()?;
+        Ok(store)
+    }
+
+    /// 既存の `./data/runs/` および `./data/meetings/` のうち SQLite 未登録分を自動バックフィルする
+    fn sync_existing_filesystem(&self) -> Result<()> {
+        if self.runs_dir.exists() {
+            for item in fs::read_dir(&self.runs_dir)? {
+                let item = item?;
+                if !item.file_type()?.is_dir() {
+                    continue;
+                }
+                let id = item.file_name().to_string_lossy().to_string();
+                if self.index.has_run(&id)? {
+                    continue;
+                }
+                let meta_path = item.path().join("meta.json");
+                if let Ok(raw) = fs::read_to_string(&meta_path) {
+                    if let Ok(mut meta) = serde_json::from_str::<RunMeta>(&raw) {
+                        if meta.task_id.trim().is_empty() {
+                            meta.task_id = meta.id.clone();
+                        }
+                        self.index.upsert_run(&meta)?;
+                        let turns_rel = format!("runs/{}/turns.jsonl", meta.id);
+                        if let Ok(turns) = self.load_turns(&meta.id) {
+                            for t in &turns {
+                                self.index.upsert_step(&meta.id, t, &turns_rel)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for legacy_id in self.legacy.list_ids()? {
+            if self.index.has_run(&legacy_id)? {
+                continue;
+            }
+            if let Ok(log) = self.legacy.load(&legacy_id) {
+                let _ = self.index.import_legacy_meeting(&log);
+            }
+        }
+
+        Ok(())
     }
 
     pub fn now_unix_secs() -> u64 {
@@ -140,19 +203,37 @@ impl RunStore {
     }
 
     pub fn create_run(&self, mode: &str, workspace_root: &str, task: &str) -> Result<RunMeta> {
+        self.create_run_with_parent(mode, workspace_root, task, None, None)
+    }
+
+    pub fn create_run_with_parent(
+        &self,
+        mode: &str,
+        workspace_root: &str,
+        task: &str,
+        parent_task_id: Option<&str>,
+        resume_from_run_id: Option<&str>,
+    ) -> Result<RunMeta> {
         let now = Self::now_unix_secs();
         let id = self.allocate_run_id(now);
         let dir = self.run_dir(&id);
         fs::create_dir_all(&dir)
             .with_context(|| format!("failed to create run directory: {}", dir.display()))?;
+        fs::create_dir_all(dir.join("checkpoints"))?;
 
         let turns_path = dir.join("turns.jsonl");
         fs::write(&turns_path, b"")
             .with_context(|| format!("failed to create {}", turns_path.display()))?;
 
+        let task_id = parent_task_id
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("task-{now}"));
+
         let meta = RunMeta {
-            schema_version: 1,
+            schema_version: 2,
             id,
+            task_id,
             mode: mode.to_string(),
             status: "running".to_string(),
             created_at_unix_secs: now,
@@ -160,12 +241,222 @@ impl RunStore {
             workspace_root: workspace_root.to_string(),
             task: task.to_string(),
             turn_count: 0,
+            resume_from_run_id: resume_from_run_id.map(str::to_string),
+            resume_count: usize::from(resume_from_run_id.is_some()),
+            checkpoint_rel_path: None,
             proposals: Vec::new(),
             final_summary: String::new(),
             error: None,
         };
         self.save_meta_and_summary(&meta)?;
         Ok(meta)
+    }
+
+    /// 中断・失敗した既存 Run をその場で再開できるよう状態を更新する
+    pub fn prepare_in_place_resume(
+        &self,
+        meta: &mut RunMeta,
+        extra_note: Option<&str>,
+    ) -> Result<()> {
+        if meta.task_id.trim().is_empty() {
+            meta.task_id = meta.id.clone();
+        }
+        meta.schema_version = meta.schema_version.max(2);
+        meta.status = "running".to_string();
+        meta.error = None;
+        meta.resume_count += 1;
+        meta.updated_at_unix_secs = Self::now_unix_secs();
+
+        if let Some(note) = extra_note.map(str::trim).filter(|s| !s.is_empty()) {
+            meta.task = format!("{}\n\n[Resume Note]: {note}", meta.task);
+        }
+
+        fs::create_dir_all(self.run_dir(&meta.id).join("checkpoints"))?;
+        self.save_meta_and_summary(meta)
+    }
+
+    pub fn save_checkpoint(&self, meta: &mut RunMeta, cp: &RunCheckpoint) -> Result<()> {
+        let dir = self.run_dir(&meta.id);
+        let cp_dir = dir.join("checkpoints");
+        fs::create_dir_all(&cp_dir)?;
+
+        let step_rel = format!("checkpoints/step-{:03}.json", meta.turn_count);
+        let payload = serde_json::to_string_pretty(cp).context("failed to serialize checkpoint")?;
+        fs::write(dir.join(&step_rel), payload.as_bytes())?;
+        fs::write(cp_dir.join("latest.json"), payload.as_bytes())?;
+
+        meta.checkpoint_rel_path = Some(step_rel);
+        meta.updated_at_unix_secs = Self::now_unix_secs();
+        self.save_meta_and_summary(meta)
+    }
+
+    pub fn load_or_reconstruct_council_checkpoint(
+        &self,
+        meta: &RunMeta,
+        workspace_context: &str,
+        total_rounds: usize,
+    ) -> Result<CouncilCheckpoint> {
+        let latest_path = self.run_dir(&meta.id).join("checkpoints").join("latest.json");
+        if latest_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&latest_path) {
+                if let Ok(RunCheckpoint::Council(mut cp)) =
+                    serde_json::from_str::<RunCheckpoint>(&raw)
+                {
+                    cp.task = meta.task.clone();
+                    cp.workspace_context = workspace_context.to_string();
+                    cp.total_rounds = cp.total_rounds.max(total_rounds.max(1));
+                    return Ok(cp);
+                }
+            }
+        }
+
+        // Phase 1 以前の実行やチェックポイント未作成ランを `turns.jsonl` から復元
+        let turns = self.load_turns(&meta.id)?;
+        let rounds_cap = total_rounds.max(1);
+        let mut current_round = 1usize;
+        let mut next_stage = "planner".to_string();
+        let mut plan = String::new();
+        let mut feedback = String::new();
+
+        for t in turns {
+            match t.role.as_str() {
+                "planner" => {
+                    current_round = t.round.max(1);
+                    let unchanged = !plan.is_empty() && t.content.trim() == plan.trim();
+                    plan = t.content;
+                    next_stage = if unchanged {
+                        "executor".to_string()
+                    } else {
+                        "reviewer".to_string()
+                    };
+                }
+                "reviewer" => {
+                    current_round = t.round.max(1);
+                    feedback = t.content;
+                    if is_approved_feedback(&feedback) || current_round >= rounds_cap {
+                        next_stage = "executor".to_string();
+                    } else {
+                        current_round += 1;
+                        next_stage = "planner".to_string();
+                    }
+                }
+                "executor" => {
+                    current_round = t.round.max(1);
+                    next_stage = "done".to_string();
+                }
+                _ => {}
+            }
+        }
+
+        Ok(CouncilCheckpoint {
+            run_id: meta.id.clone(),
+            task: meta.task.clone(),
+            workspace_context: workspace_context.to_string(),
+            total_rounds: rounds_cap,
+            current_round,
+            next_stage,
+            plan,
+            feedback,
+            updated_at_unix_secs: Self::now_unix_secs(),
+        })
+    }
+
+    pub fn load_or_reconstruct_agent_checkpoint(
+        &self,
+        meta: &RunMeta,
+        system_prompt: &str,
+        max_steps: usize,
+        extra_note: Option<&str>,
+    ) -> Result<AgentLoopCheckpoint> {
+        let latest_path = self.run_dir(&meta.id).join("checkpoints").join("latest.json");
+        if latest_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&latest_path) {
+                if let Ok(RunCheckpoint::AgentLoop(mut cp)) =
+                    serde_json::from_str::<RunCheckpoint>(&raw)
+                {
+                    cp.max_steps = cp.max_steps.max(max_steps.max(1));
+                    cp.task = meta.task.clone();
+                    if let Some(note) = extra_note.map(str::trim).filter(|s| !s.is_empty()) {
+                        cp.messages.push(Message {
+                            role: "user".to_string(),
+                            content: format!("追加の再開指示: {note}"),
+                            tool_calls: None,
+                        });
+                    }
+                    return Ok(cp);
+                }
+            }
+        }
+
+        let turns = self.load_turns(&meta.id)?;
+        let mut messages = vec![
+            Message {
+                role: "system".to_string(),
+                content: system_prompt.to_string(),
+                tool_calls: None,
+            },
+            Message {
+                role: "user".to_string(),
+                content: meta.task.clone(),
+                tool_calls: None,
+            },
+        ];
+
+        let mut last_round = 0usize;
+        for t in turns {
+            last_round = last_round.max(t.round);
+            if matches!(t.role.as_str(), "assistant" | "tool") {
+                messages.push(Message {
+                    role: t.role,
+                    content: t.content,
+                    tool_calls: None,
+                });
+            }
+        }
+
+        Ok(AgentLoopCheckpoint {
+            run_id: meta.id.clone(),
+            task: meta.task.clone(),
+            next_step: (last_round + 1).max(1),
+            max_steps: max_steps.max(1),
+            messages,
+            last_tool_signature: None,
+            completed: false,
+            updated_at_unix_secs: Self::now_unix_secs(),
+        })
+    }
+
+    /// 長大なツール出力を `artifacts/` に保存して SQLite に記録し、参照用の相対パスを返す
+    pub fn save_artifact(
+        &self,
+        meta: &RunMeta,
+        step_seq: usize,
+        tool_name: &str,
+        full_output: &str,
+    ) -> Result<String> {
+        let dir = self.run_dir(&meta.id);
+        let art_dir = dir.join("artifacts");
+        fs::create_dir_all(&art_dir)?;
+
+        let safe_tool = sanitize_filename(tool_name);
+        let rel_inside_run = format!("artifacts/step-{step_seq:03}_{safe_tool}.txt");
+        let full_path = dir.join(&rel_inside_run);
+        fs::write(&full_path, full_output.as_bytes())
+            .with_context(|| format!("failed to write artifact {}", full_path.display()))?;
+
+        let digest = sha256_str(full_output);
+        let now = Self::now_unix_secs();
+        self.index.insert_artifact(
+            &meta.id,
+            step_seq,
+            tool_name,
+            &rel_inside_run,
+            full_output.len(),
+            &digest,
+            now,
+        )?;
+
+        Ok(format!("data/runs/{}/{}", meta.id, rel_inside_run))
     }
 
     pub fn append_turn(&self, meta: &mut RunMeta, mut turn: TurnRecord) -> Result<()> {
@@ -182,6 +473,8 @@ impl RunStore {
             .with_context(|| format!("failed to open {}", turns_path.display()))?;
         writeln!(file, "{line}")?;
 
+        let turns_rel = format!("runs/{}/turns.jsonl", meta.id);
+        self.index.upsert_step(&meta.id, &turn, &turns_rel)?;
         self.save_meta_and_summary(meta)
     }
 
@@ -231,7 +524,10 @@ impl RunStore {
                 let diff_rel = format!("diffs/{index:03}_{safe_name}.patch");
 
                 fs::write(dir.join(&staged_rel), raw.content.as_bytes()).with_context(|| {
-                    format!("failed to write staged file: {}", dir.join(&staged_rel).display())
+                    format!(
+                        "failed to write staged file: {}",
+                        dir.join(&staged_rel).display()
+                    )
                 })?;
 
                 match policy.resolve_writable_path(&raw.target) {
@@ -423,14 +719,12 @@ impl RunStore {
                         continue;
                     }
 
-                    // 適用前の元ファイルを snapshots/ に退避（ロールバック用）
                     fs::create_dir_all(dir.join("snapshots"))?;
                     let safe_name = sanitize_filename(&p.target);
                     let snap_rel = format!("snapshots/{:03}_{safe_name}.bak", p.index);
                     fs::write(dir.join(&snap_rel), &current_bytes)?;
                     p.snapshot_rel_path = Some(snap_rel);
 
-                    // 適用直前の実ファイル内容に合わせて diff も最新化
                     fs::create_dir_all(dir.join("diffs"))?;
                     let diff_rel = p
                         .diff_rel_path
@@ -522,88 +816,26 @@ impl RunStore {
         Ok(messages)
     }
 
-    pub fn list_entries(&self) -> Result<Vec<RunListEntry>> {
-        let mut entries = Vec::new();
+    pub fn list_entries(
+        &self,
+        status_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RunListEntry>> {
+        self.index.list_runs(status_filter, limit)
+    }
 
-        if self.runs_dir.exists() {
-            for item in fs::read_dir(&self.runs_dir)? {
-                let item = item?;
-                if !item.file_type()?.is_dir() {
-                    continue;
-                }
-                let id = item.file_name().to_string_lossy().to_string();
-                let meta_path = item.path().join("meta.json");
-                if let Ok(raw) = fs::read_to_string(&meta_path) {
-                    if let Ok(meta) = serde_json::from_str::<RunMeta>(&raw) {
-                        let applied_cnt = meta.proposals.iter().filter(|p| p.applied).count();
-                        entries.push(RunListEntry {
-                            id: meta.id,
-                            created_at_unix_secs: meta.created_at_unix_secs,
-                            mode: meta.mode,
-                            status: meta.status,
-                            turn_count: meta.turn_count,
-                            proposal_total: meta.proposals.len(),
-                            proposal_applied: applied_cnt,
-                            task: meta.task,
-                        });
-                        continue;
-                    }
-                }
-                let ts = parse_trailing_secs(&id);
-                entries.push(RunListEntry {
-                    id,
-                    created_at_unix_secs: ts,
-                    mode: "unknown".to_string(),
-                    status: "unknown".to_string(),
-                    turn_count: 0,
-                    proposal_total: 0,
-                    proposal_applied: 0,
-                    task: String::new(),
-                });
-            }
-        }
+    pub fn search_entries(&self, keyword: &str, limit: usize) -> Result<Vec<RunListEntry>> {
+        self.index.search_runs(keyword, limit)
+    }
 
-        // 旧 data/meetings/meeting-* の一覧も統合
-        for legacy_id in self.legacy.list_ids()? {
-            if let Ok(log) = self.legacy.load(&legacy_id) {
-                let applied_cnt = log.proposals.iter().filter(|p| p.applied).count();
-                entries.push(RunListEntry {
-                    id: log.id,
-                    created_at_unix_secs: log.created_at_unix_secs,
-                    mode: "council".to_string(),
-                    status: "legacy".to_string(),
-                    turn_count: log.turns.len(),
-                    proposal_total: log.proposals.len(),
-                    proposal_applied: applied_cnt,
-                    task: log.task,
-                });
-            } else {
-                let ts = parse_trailing_secs(&legacy_id);
-                entries.push(RunListEntry {
-                    id: legacy_id,
-                    created_at_unix_secs: ts,
-                    mode: "council".to_string(),
-                    status: "legacy".to_string(),
-                    turn_count: 0,
-                    proposal_total: 0,
-                    proposal_applied: 0,
-                    task: String::new(),
-                });
-            }
-        }
-
-        entries.sort_by(|a, b| {
-            b.created_at_unix_secs
-                .cmp(&a.created_at_unix_secs)
-                .then_with(|| b.id.cmp(&a.id))
-        });
-        Ok(entries)
+    pub fn db_stats(&self) -> Result<DbStats> {
+        self.index.stats()
     }
 
     pub fn resolve_id(&self, id_or_latest: &str) -> Result<String> {
         if id_or_latest == "latest" {
             return self
-                .list_entries()?
+                .list_entries(None, 1)?
                 .into_iter()
                 .next()
                 .map(|e| e.id)
@@ -617,11 +849,36 @@ impl RunStore {
         bail!("run/meeting log not found: {id_or_latest}");
     }
 
+    /// `--resume` 用に再開対象 Run ID を解決する (`latest` は直近の `failed` または `running` を優先選択)
+    pub fn resolve_resume_target(&self, id_or_latest: &str) -> Result<String> {
+        if id_or_latest == "latest" {
+            if let Some(id) = self.index.find_latest_resumable_id()? {
+                return Ok(id);
+            }
+            bail!(
+                "再開可能な中断・失敗ラン (status=failed / running) が見つかりません。\n完了済みランを引き継いで追加指示を出す場合は `cargo run -- run --resume <RUN_ID> \"追加指示\"` を指定してください。"
+            );
+        }
+        if self.run_dir(id_or_latest).join("meta.json").is_file() {
+            return Ok(id_or_latest.to_string());
+        }
+        if self.legacy.exists(id_or_latest) {
+            bail!(
+                "{id_or_latest} は旧形式 (data/meetings/) のログのため `--resume` には対応していません。"
+            );
+        }
+        bail!("指定された実行 ID が見つかりません: {id_or_latest}");
+    }
+
     pub fn load_meta(&self, id: &str) -> Result<RunMeta> {
         let meta_path = self.run_dir(id).join("meta.json");
         let raw = fs::read_to_string(&meta_path)
             .with_context(|| format!("run meta.json not found: {}", meta_path.display()))?;
-        serde_json::from_str(&raw).context("failed to parse meta.json")
+        let mut meta: RunMeta = serde_json::from_str(&raw).context("failed to parse meta.json")?;
+        if meta.task_id.trim().is_empty() {
+            meta.task_id = meta.id.clone();
+        }
+        Ok(meta)
     }
 
     pub fn load_turns(&self, run_id: &str) -> Result<Vec<TurnRecord>> {
@@ -700,7 +957,6 @@ impl RunStore {
             return Ok(out);
         }
 
-        // 旧 meeting-* 向けフォールバック: final_summary からオンザフライで diff を生成
         let log = self.legacy.load(&id)?;
         let raws = extract_raw_proposals(&log.final_summary);
         if raws.is_empty() {
@@ -729,7 +985,10 @@ impl RunStore {
                 out.push_str(&patch);
                 out.push('\n');
             } else {
-                out.push_str(&format!("## #{idx} [run_shell]\n  cmd: `{}`\n\n", raw.target));
+                out.push_str(&format!(
+                    "## #{idx} [run_shell]\n  cmd: `{}`\n\n",
+                    raw.target
+                ));
             }
         }
         Ok(out)
@@ -778,7 +1037,6 @@ impl RunStore {
             });
         }
 
-        // 旧 data/meetings/meeting-* の適用フォールバック
         let mut log = self.legacy.load(&id)?;
         if !log.proposals.is_empty() && log.proposals.iter().all(|p| p.applied) && !force {
             bail!(
@@ -805,7 +1063,10 @@ impl RunStore {
             if !raw.closed {
                 let msg = "ERROR: 提案コードブロックが閉じられていないためスキップしました"
                     .to_string();
-                lines.push(format!("[{}] {} (applied=false) -> {}", raw.kind, raw.target, msg));
+                lines.push(format!(
+                    "[{}] {} (applied=false) -> {}",
+                    raw.kind, raw.target, msg
+                ));
                 legacy_proposals.push(ActionProposal {
                     kind: raw.kind,
                     target: raw.target,
@@ -827,7 +1088,10 @@ impl RunStore {
                         if let Some(logger) = audit {
                             let _ = logger.record(step, "write_file", true, &out);
                         }
-                        lines.push(format!("[write_file] {} (applied=true) -> {}", raw.target, out));
+                        lines.push(format!(
+                            "[write_file] {} (applied=true) -> {}",
+                            raw.target, out
+                        ));
                         legacy_proposals.push(ActionProposal {
                             kind: "write_file".to_string(),
                             target: raw.target,
@@ -841,7 +1105,10 @@ impl RunStore {
                         if let Some(logger) = audit {
                             let _ = logger.record(step, "write_file", false, &msg);
                         }
-                        lines.push(format!("[write_file] {} (applied=false) -> {}", raw.target, msg));
+                        lines.push(format!(
+                            "[write_file] {} (applied=false) -> {}",
+                            raw.target, msg
+                        ));
                         legacy_proposals.push(ActionProposal {
                             kind: "write_file".to_string(),
                             target: raw.target,
@@ -860,7 +1127,10 @@ impl RunStore {
                         if let Some(logger) = audit {
                             let _ = logger.record(step, "run_shell", true, &out);
                         }
-                        lines.push(format!("[run_shell] {} (applied=true) -> {}", raw.target, out));
+                        lines.push(format!(
+                            "[run_shell] {} (applied=true) -> {}",
+                            raw.target, out
+                        ));
                         legacy_proposals.push(ActionProposal {
                             kind: "run_shell".to_string(),
                             target: raw.target,
@@ -874,7 +1144,10 @@ impl RunStore {
                         if let Some(logger) = audit {
                             let _ = logger.record(step, "run_shell", false, &msg);
                         }
-                        lines.push(format!("[run_shell] {} (applied=false) -> {}", raw.target, msg));
+                        lines.push(format!(
+                            "[run_shell] {} (applied=false) -> {}",
+                            raw.target, msg
+                        ));
                         legacy_proposals.push(ActionProposal {
                             kind: "run_shell".to_string(),
                             target: raw.target,
@@ -889,6 +1162,7 @@ impl RunStore {
 
         log.proposals = legacy_proposals;
         let saved_dir = self.legacy.save(&log)?;
+        let _ = self.index.import_legacy_meeting(&log);
         Ok(ApplyOutcome { saved_dir, lines })
     }
 
@@ -944,7 +1218,10 @@ impl RunStore {
             step_idx += 1;
             if p.existed_before {
                 let snap_rel = p.snapshot_rel_path.as_ref().with_context(|| {
-                    format!("snapshot path missing for proposal #{} ({})", p.index, p.target)
+                    format!(
+                        "snapshot path missing for proposal #{} ({})",
+                        p.index, p.target
+                    )
                 })?;
                 let snap_bytes = fs::read(dir.join(snap_rel)).with_context(|| {
                     format!("failed to read snapshot {}", dir.join(snap_rel).display())
@@ -1004,6 +1281,7 @@ impl RunStore {
         fs::write(&summary_path, md)
             .with_context(|| format!("failed to write {}", summary_path.display()))?;
 
+        self.index.upsert_run(meta)?;
         Ok(())
     }
 
@@ -1011,13 +1289,26 @@ impl RunStore {
         let mut out = String::new();
         out.push_str(&format!("# {}\n\n", meta.id));
         out.push_str(&format!(
-            "- Mode: `{}`\n- Status: `{}`\n- Workspace: `{}`\n- Created (unix): `{}`\n- Updated (unix): `{}`\n- Task: {}\n\n",
+            "- Task ID: `{}`\n- Mode: `{}`\n- Status: `{}`\n- Workspace: `{}`\n- Resumed Count: `{}`\n",
+            if meta.task_id.is_empty() {
+                meta.id.as_str()
+            } else {
+                meta.task_id.as_str()
+            },
             meta.mode,
             meta.status,
             meta.workspace_root,
-            meta.created_at_unix_secs,
-            meta.updated_at_unix_secs,
-            meta.task
+            meta.resume_count,
+        ));
+        if let Some(parent_run) = &meta.resume_from_run_id {
+            out.push_str(&format!("- Resumed From: `{parent_run}`\n"));
+        }
+        if let Some(cp_rel) = &meta.checkpoint_rel_path {
+            out.push_str(&format!("- Latest Checkpoint: `{cp_rel}`\n"));
+        }
+        out.push_str(&format!(
+            "- Created (unix): `{}`\n- Updated (unix): `{}`\n- Task: {}\n\n",
+            meta.created_at_unix_secs, meta.updated_at_unix_secs, meta.task
         ));
 
         if let Some(err) = &meta.error {
@@ -1096,13 +1387,6 @@ fn sanitize_filename(rel_path: &str) -> String {
     }
 }
 
-fn parse_trailing_secs(id: &str) -> u64 {
-    id.split('-')
-        .nth(1)
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0)
-}
-
 fn parse_fence_open<'a>(trimmed: &'a str, tag: &str) -> Option<(usize, &'a str)> {
     let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
     if ticks < 3 {
@@ -1145,7 +1429,6 @@ where
     (body, closed)
 }
 
-/// LLM 出力テキストから ````file:...```` および ````cmd```` 提案ブロックを抽出する
 pub fn extract_raw_proposals(text: &str) -> Vec<RawProposal> {
     let mut out = Vec::new();
     let mut lines = text.lines();
