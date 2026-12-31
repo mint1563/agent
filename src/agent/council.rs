@@ -1,8 +1,7 @@
 use crate::ollama::client::OllamaClient;
-use crate::ollama::types::{ChatRequest, Message, ModelOptions};
-use crate::storage::audit::AuditLogger;
-use crate::storage::council_log::{ActionProposal, CouncilTurn, MeetingLog};
-use crate::tools::registry::ToolRegistry;
+use crate::ollama::types::{ChatRequest, ChatResponse, Message, ModelOptions};
+use crate::storage::checkpoint::{is_approved_feedback, CouncilCheckpoint, RunCheckpoint};
+use crate::storage::run_store::{RunMeta, RunStore, TurnRecord};
 use anyhow::{Context, Result};
 use std::io::{self, Write};
 use std::path::Path;
@@ -25,171 +24,232 @@ pub fn load_prompt_or_default(path: &Path, fallback: &str) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|_| fallback.to_string())
 }
 
-fn clean_approval_line(line: &str) -> String {
-    line.trim()
-        .trim_matches(|c: char| {
-            matches!(
-                c,
-                '*' | '`' | '#' | '>' | '-' | '[' | ']' | '(' | ')' | '「' | '」' | ':' | '：' | ' '
-            )
-        })
-        .to_ascii_uppercase()
-}
-
-fn is_approved(feedback: &str) -> bool {
-    let lines: Vec<&str> = feedback
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    if let Some(first) = lines.first() {
-        if clean_approval_line(first).starts_with("APPROVED") {
-            return true;
-        }
-    }
-    lines.iter().any(|l| {
-        let c = clean_approval_line(l);
-        c == "APPROVED" || c.starts_with("APPROVED ") || c.starts_with("APPROVED(")
-    })
-}
-
 async fn run_member_turn(
     client: &OllamaClient,
     req: &ChatRequest,
     header: &str,
     stream: bool,
-) -> Result<String> {
+) -> Result<ChatResponse> {
     println!("\n------------------------------------------------------------");
     println!("{header}");
     println!("------------------------------------------------------------");
     let _ = io::stdout().flush();
 
-    let content = if stream {
-        let resp = client
+    let resp = if stream {
+        let r = client
             .chat_stream(req, |chunk| {
                 print!("{chunk}");
                 let _ = io::stdout().flush();
             })
             .await?;
-        if !resp.message.content.ends_with('\n') {
+        if !r.message.content.ends_with('\n') {
             println!();
         }
-        resp.message.content
+        r
     } else {
-        let resp = client.chat(req).await?;
-        println!("{}", resp.message.content);
-        resp.message.content
+        let r = client.chat(req).await?;
+        println!("{}", r.message.content);
+        r
     };
 
     let _ = io::stdout().flush();
-    Ok(content)
+    Ok(resp)
 }
 
-pub async fn run_council_with_log(
+/// 合議を実行しながら 1 ターン完了ごとに `turns.jsonl`・`checkpoints/step-NNN.json`・`agent.sqlite` へ逐次保存する。
+/// `resume_cp` が渡された場合は完了済みステージをスキップし、中断したステージから再開する。
+pub async fn run_council_streaming(
     client: &OllamaClient,
     cfg: &CouncilConfig,
     workspace_context: &str,
     task: &str,
-    meeting_id: &str,
-    created_at_unix_secs: u64,
-) -> Result<MeetingLog> {
-    let mut plan = String::new();
-    let mut feedback = String::new();
-    let mut turns = Vec::new();
-    let mut last_round = 1;
+    store: &RunStore,
+    meta: &mut RunMeta,
+    resume_cp: Option<CouncilCheckpoint>,
+) -> Result<String> {
     let total_rounds = cfg.rounds.max(1);
+    let is_resumed = resume_cp.is_some();
+
+    let mut cp = match resume_cp {
+        Some(mut existing) => {
+            existing.total_rounds = existing.total_rounds.max(total_rounds);
+            existing.task = task.to_string();
+            existing.workspace_context = workspace_context.to_string();
+            store.save_checkpoint(meta, &RunCheckpoint::Council(existing.clone()))?;
+            existing
+        }
+        None => {
+            let fresh = CouncilCheckpoint {
+                run_id: meta.id.clone(),
+                task: task.to_string(),
+                workspace_context: workspace_context.to_string(),
+                total_rounds,
+                current_round: 1,
+                next_stage: "planner".to_string(),
+                plan: String::new(),
+                feedback: String::new(),
+                updated_at_unix_secs: RunStore::now_unix_secs(),
+            };
+            store.save_checkpoint(meta, &RunCheckpoint::Council(fresh.clone()))?;
+            fresh
+        }
+    };
 
     println!("\n============================================================");
-    println!("[Council Meeting] {meeting_id}");
-    println!("Task: {task}");
+    if is_resumed {
+        println!(
+            "[Council Run Resumed] {} (stage={}, round={}/{})",
+            meta.id, cp.next_stage, cp.current_round, cp.total_rounds
+        );
+    } else {
+        println!("[Council Run] {}", meta.id);
+    }
+    println!("Task: {}", cp.task);
     println!("============================================================");
 
-    for round in 1..=total_rounds {
-        last_round = round;
-        debug!(round, model = %cfg.planner_model, "council planner turn");
-        let planner_user = if feedback.is_empty() {
-            format!("Workspace:\n{workspace_context}\n\nTask:\n{task}")
-        } else {
-            format!(
-                "Workspace:\n{workspace_context}\n\nTask:\n{task}\n\nPrevious plan:\n{plan}\n\nReviewer feedback:\n{feedback}"
-            )
-        };
-
-        let planner_header = format!(
-            "[Round {round}/{total_rounds}] Planner ({})",
-            cfg.planner_model
-        );
-        let plan_req = ChatRequest {
-            model: cfg.planner_model.clone(),
-            messages: vec![
-                Message {
-                    role: "system".to_string(),
-                    content: cfg.planner_prompt.clone(),
-                    tool_calls: None,
-                },
-                Message {
-                    role: "user".to_string(),
-                    content: planner_user,
-                    tool_calls: None,
-                },
-            ],
-            stream: cfg.stream,
-            tools: vec![],
-            options: Some(cfg.options.clone()),
-        };
-        let new_plan = run_member_turn(client, &plan_req, &planner_header, cfg.stream)
-            .await
-            .context("planner chat failed")?;
-        let plan_unchanged = !plan.is_empty() && new_plan.trim() == plan.trim();
-        plan = new_plan;
-        turns.push(CouncilTurn {
-            round,
-            role: "planner".to_string(),
-            model: cfg.planner_model.clone(),
-            content: plan.clone(),
-        });
-
-        if plan_unchanged {
-            println!("\n>> [Consensus] Plan converged with no further changes; proceeding to Executor.");
+    while cp.next_stage != "executor" && cp.next_stage != "done" {
+        let round = cp.current_round;
+        if round > cp.total_rounds {
+            cp.next_stage = "executor".to_string();
             break;
         }
 
-        debug!(round, model = %cfg.reviewer_model, "council reviewer turn");
-        let reviewer_header = format!(
-            "[Round {round}/{total_rounds}] Reviewer ({})",
-            cfg.reviewer_model
-        );
-        let rev_req = ChatRequest {
-            model: cfg.reviewer_model.clone(),
-            messages: vec![
-                Message {
-                    role: "system".to_string(),
-                    content: cfg.reviewer_prompt.clone(),
-                    tool_calls: None,
-                },
-                Message {
-                    role: "user".to_string(),
-                    content: format!("Task:\n{task}\n\nProposed plan:\n{plan}"),
-                    tool_calls: None,
-                },
-            ],
-            stream: cfg.stream,
-            tools: vec![],
-            options: Some(cfg.options.clone()),
-        };
-        feedback = run_member_turn(client, &rev_req, &reviewer_header, cfg.stream)
-            .await
-            .context("reviewer chat failed")?;
-        turns.push(CouncilTurn {
-            round,
-            role: "reviewer".to_string(),
-            model: cfg.reviewer_model.clone(),
-            content: feedback.clone(),
-        });
+        if cp.next_stage == "planner" {
+            debug!(round, model = %cfg.planner_model, "council planner turn");
+            let planner_user = if cp.feedback.is_empty() {
+                format!("Workspace:\n{}\n\nTask:\n{}", cp.workspace_context, cp.task)
+            } else {
+                format!(
+                    "Workspace:\n{}\n\nTask:\n{}\n\nPrevious plan:\n{}\n\nReviewer feedback:\n{}",
+                    cp.workspace_context, cp.task, cp.plan, cp.feedback
+                )
+            };
 
-        if is_approved(&feedback) {
-            println!("\n>> [Consensus] Reviewer approved the plan at Round {round}.");
+            let planner_header = format!(
+                "[Round {round}/{}] Planner ({})",
+                cp.total_rounds, cfg.planner_model
+            );
+            let plan_req = ChatRequest {
+                model: cfg.planner_model.clone(),
+                messages: vec![
+                    Message {
+                        role: "system".to_string(),
+                        content: cfg.planner_prompt.clone(),
+                        tool_calls: None,
+                    },
+                    Message {
+                        role: "user".to_string(),
+                        content: planner_user,
+                        tool_calls: None,
+                    },
+                ],
+                stream: cfg.stream,
+                tools: vec![],
+                options: Some(cfg.options.clone()),
+            };
+
+            let plan_resp = run_member_turn(client, &plan_req, &planner_header, cfg.stream)
+                .await
+                .context("planner chat failed")?;
+            let new_plan = plan_resp.message.content;
+            let plan_unchanged = !cp.plan.is_empty() && new_plan.trim() == cp.plan.trim();
+            cp.plan = new_plan;
+
+            store.append_turn(
+                meta,
+                TurnRecord {
+                    seq: 0,
+                    round,
+                    role: "planner".to_string(),
+                    model: cfg.planner_model.clone(),
+                    ts_unix_secs: RunStore::now_unix_secs(),
+                    prompt_eval_count: plan_resp.prompt_eval_count,
+                    eval_count: plan_resp.eval_count,
+                    truncated_by_repetition: plan_resp.truncated_by_repetition,
+                    content: cp.plan.clone(),
+                },
+            )?;
+
+            if plan_unchanged {
+                println!(
+                    "\n>> [Consensus] Plan converged with no further changes; proceeding to Executor."
+                );
+                cp.next_stage = "executor".to_string();
+            } else {
+                cp.next_stage = "reviewer".to_string();
+            }
+            cp.updated_at_unix_secs = RunStore::now_unix_secs();
+            store.save_checkpoint(meta, &RunCheckpoint::Council(cp.clone()))?;
+        } else if cp.next_stage == "reviewer" {
+            debug!(round, model = %cfg.reviewer_model, "council reviewer turn");
+            let reviewer_header = format!(
+                "[Round {round}/{}] Reviewer ({})",
+                cp.total_rounds, cfg.reviewer_model
+            );
+            let rev_req = ChatRequest {
+                model: cfg.reviewer_model.clone(),
+                messages: vec![
+                    Message {
+                        role: "system".to_string(),
+                        content: cfg.reviewer_prompt.clone(),
+                        tool_calls: None,
+                    },
+                    Message {
+                        role: "user".to_string(),
+                        content: format!("Task:\n{}\n\nProposed plan:\n{}", cp.task, cp.plan),
+                        tool_calls: None,
+                    },
+                ],
+                stream: cfg.stream,
+                tools: vec![],
+                options: Some(cfg.options.clone()),
+            };
+
+            let rev_resp = run_member_turn(client, &rev_req, &reviewer_header, cfg.stream)
+                .await
+                .context("reviewer chat failed")?;
+            cp.feedback = rev_resp.message.content;
+
+            store.append_turn(
+                meta,
+                TurnRecord {
+                    seq: 0,
+                    round,
+                    role: "reviewer".to_string(),
+                    model: cfg.reviewer_model.clone(),
+                    ts_unix_secs: RunStore::now_unix_secs(),
+                    prompt_eval_count: rev_resp.prompt_eval_count,
+                    eval_count: rev_resp.eval_count,
+                    truncated_by_repetition: rev_resp.truncated_by_repetition,
+                    content: cp.feedback.clone(),
+                },
+            )?;
+
+            if is_approved_feedback(&cp.feedback) {
+                println!("\n>> [Consensus] Reviewer approved the plan at Round {round}.");
+                cp.next_stage = "executor".to_string();
+            } else if round >= cp.total_rounds {
+                cp.next_stage = "executor".to_string();
+            } else {
+                cp.current_round = round + 1;
+                cp.next_stage = "planner".to_string();
+            }
+            cp.updated_at_unix_secs = RunStore::now_unix_secs();
+            store.save_checkpoint(meta, &RunCheckpoint::Council(cp.clone()))?;
+        } else {
+            cp.next_stage = "executor".to_string();
             break;
+        }
+    }
+
+    if cp.next_stage == "done" {
+        if !meta.final_summary.is_empty() {
+            return Ok(meta.final_summary.clone());
+        }
+        if let Ok(turns) = store.load_turns(&meta.id) {
+            if let Some(exec_turn) = turns.into_iter().rev().find(|t| t.role == "executor") {
+                return Ok(exec_turn.content);
+            }
         }
     }
 
@@ -209,7 +269,8 @@ pub async fn run_council_with_log(
             Message {
                 role: "user".to_string(),
                 content: format!(
-                    "Workspace:\n{workspace_context}\n\nTask:\n{task}\n\nAgreed plan:\n{plan}\n\nReviewer notes:\n{feedback}"
+                    "Workspace:\n{}\n\nTask:\n{}\n\nAgreed plan:\n{}\n\nReviewer notes:\n{}",
+                    cp.workspace_context, cp.task, cp.plan, cp.feedback
                 ),
                 tool_calls: None,
             },
@@ -218,214 +279,30 @@ pub async fn run_council_with_log(
         tools: vec![],
         options: Some(cfg.options.clone()),
     };
-    let final_summary = run_member_turn(client, &exec_req, &executor_header, cfg.stream)
+
+    let exec_resp = run_member_turn(client, &exec_req, &executor_header, cfg.stream)
         .await
         .context("executor chat failed")?;
+    let final_summary = exec_resp.message.content;
 
-    turns.push(CouncilTurn {
-        round: last_round,
-        role: "executor".to_string(),
-        model: cfg.executor_model.clone(),
-        content: final_summary.clone(),
-    });
+    store.append_turn(
+        meta,
+        TurnRecord {
+            seq: 0,
+            round: cp.current_round,
+            role: "executor".to_string(),
+            model: cfg.executor_model.clone(),
+            ts_unix_secs: RunStore::now_unix_secs(),
+            prompt_eval_count: exec_resp.prompt_eval_count,
+            eval_count: exec_resp.eval_count,
+            truncated_by_repetition: exec_resp.truncated_by_repetition,
+            content: final_summary.clone(),
+        },
+    )?;
 
-    Ok(MeetingLog {
-        id: meeting_id.to_string(),
-        created_at_unix_secs,
-        task: task.to_string(),
-        turns,
-        proposals: Vec::new(),
-        final_summary,
-    })
-}
+    cp.next_stage = "done".to_string();
+    cp.updated_at_unix_secs = RunStore::now_unix_secs();
+    store.save_checkpoint(meta, &RunCheckpoint::Council(cp))?;
 
-fn parse_fence_open<'a>(trimmed: &'a str, tag: &str) -> Option<(usize, &'a str)> {
-    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
-    if ticks < 3 {
-        return None;
-    }
-    let rest = &trimmed[ticks..];
-    rest.strip_prefix(tag).map(|after| (ticks, after))
-}
-
-fn read_fenced_block<'a, I>(lines: &mut I, fence_ticks: usize) -> (String, bool)
-where
-    I: Iterator<Item = &'a str>,
-{
-    let closing_fence = "`".repeat(fence_ticks);
-    let mut body = String::new();
-    let mut nested_triple = false;
-    let mut closed = false;
-
-    for l in lines {
-        let t = l.trim();
-        if fence_ticks == 3 {
-            if !nested_triple {
-                if t == "```" {
-                    closed = true;
-                    break;
-                } else if t.starts_with("```") && t.len() > 3 {
-                    nested_triple = true;
-                }
-            } else if t == "```" {
-                nested_triple = false;
-            }
-        } else if t == closing_fence {
-            closed = true;
-            break;
-        }
-        body.push_str(l);
-        body.push('\n');
-    }
-
-    (body, closed)
-}
-
-pub async fn apply_proposals_from_text(
-    registry: &ToolRegistry,
-    audit: Option<&AuditLogger>,
-    apply: bool,
-    text: &str,
-) -> Vec<ActionProposal> {
-    let mut proposals = Vec::new();
-    let mut lines = text.lines();
-    let mut step_idx = 0usize;
-
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if let Some((ticks, raw_path)) = parse_fence_open(trimmed, "file:") {
-            let path = raw_path
-                .trim_end_matches('`')
-                .trim()
-                .trim_matches('"')
-                .trim_matches('\'');
-            let (body, closed) = read_fenced_block(&mut lines, ticks);
-            if path.is_empty() {
-                continue;
-            }
-            if !closed {
-                proposals.push(ActionProposal {
-                    kind: "write_file".to_string(),
-                    target: path.to_string(),
-                    payload: format!("{} bytes (unclosed)", body.len()),
-                    applied: false,
-                    result: "ERROR: 提案コードブロックが閉じられていないため適用をスキップしました"
-                        .to_string(),
-                });
-                continue;
-            }
-
-            if !apply {
-                proposals.push(ActionProposal {
-                    kind: "write_file".to_string(),
-                    target: path.to_string(),
-                    payload: format!("{} bytes", body.len()),
-                    applied: false,
-                    result: "pending (check with `logs show` and run `logs apply`)".to_string(),
-                });
-                continue;
-            }
-
-            step_idx += 1;
-            let res = registry
-                .dispatch(
-                    "write_file",
-                    serde_json::json!({ "path": path, "content": body }),
-                )
-                .await;
-            match res {
-                Ok(out) => {
-                    if let Some(logger) = audit {
-                        let _ = logger.record(step_idx, "write_file", true, &out);
-                    }
-                    proposals.push(ActionProposal {
-                        kind: "write_file".to_string(),
-                        target: path.to_string(),
-                        payload: format!("{} bytes", body.len()),
-                        applied: true,
-                        result: out,
-                    });
-                }
-                Err(e) => {
-                    let msg = format!("ERROR: {e}");
-                    if let Some(logger) = audit {
-                        let _ = logger.record(step_idx, "write_file", false, &msg);
-                    }
-                    proposals.push(ActionProposal {
-                        kind: "write_file".to_string(),
-                        target: path.to_string(),
-                        payload: format!("{} bytes", body.len()),
-                        applied: false,
-                        result: msg,
-                    });
-                }
-            }
-        } else if let Some((ticks, after_cmd)) = parse_fence_open(trimmed, "cmd") {
-            if !after_cmd.trim().is_empty() {
-                continue;
-            }
-            let (raw_cmd, closed) = read_fenced_block(&mut lines, ticks);
-            let cmd = raw_cmd.trim().to_string();
-            if cmd.is_empty() {
-                continue;
-            }
-            if !closed {
-                proposals.push(ActionProposal {
-                    kind: "run_shell".to_string(),
-                    target: cmd.clone(),
-                    payload: cmd,
-                    applied: false,
-                    result: "ERROR: コマンドブロックが閉じられていないため実行をスキップしました"
-                        .to_string(),
-                });
-                continue;
-            }
-
-            if !apply {
-                proposals.push(ActionProposal {
-                    kind: "run_shell".to_string(),
-                    target: cmd.clone(),
-                    payload: cmd,
-                    applied: false,
-                    result: "pending (check with `logs show` and run `logs apply --allow-shell`)"
-                        .to_string(),
-                });
-                continue;
-            }
-
-            step_idx += 1;
-            let res = registry
-                .dispatch("run_shell", serde_json::json!({ "command": cmd }))
-                .await;
-            match res {
-                Ok(out) => {
-                    if let Some(logger) = audit {
-                        let _ = logger.record(step_idx, "run_shell", true, &out);
-                    }
-                    proposals.push(ActionProposal {
-                        kind: "run_shell".to_string(),
-                        target: cmd,
-                        payload: out.lines().next().unwrap_or("").to_string(),
-                        applied: true,
-                        result: out,
-                    });
-                }
-                Err(e) => {
-                    let msg = format!("ERROR: {e}");
-                    if let Some(logger) = audit {
-                        let _ = logger.record(step_idx, "run_shell", false, &msg);
-                    }
-                    proposals.push(ActionProposal {
-                        kind: "run_shell".to_string(),
-                        target: cmd,
-                        payload: String::new(),
-                        applied: false,
-                        result: msg,
-                    });
-                }
-            }
-        }
-    }
-
-    proposals
+    Ok(final_summary)
 }

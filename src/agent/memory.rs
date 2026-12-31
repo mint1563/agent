@@ -17,6 +17,15 @@ impl ConversationMemory {
         }
     }
 
+    pub fn from_messages(messages: Vec<Message>, max_messages: usize) -> Self {
+        let mut mem = Self {
+            messages,
+            max_messages: max_messages.max(4),
+        };
+        mem.compact_if_needed();
+        mem
+    }
+
     pub fn push(&mut self, msg: Message) {
         self.messages.push(msg);
         self.compact_if_needed();

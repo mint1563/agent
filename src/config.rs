@@ -1,7 +1,37 @@
 use crate::ollama::types::ModelOptions;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicyConfig {
+    #[default]
+    AutoSafe,
+    NonInteractive,
+    Prompt,
+    Deny,
+}
+
+impl ApprovalPolicyConfig {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoSafe => "auto_safe",
+            Self::NonInteractive => "non_interactive",
+            Self::Prompt => "prompt",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+impl Deref for ApprovalPolicyConfig {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AppConfig {
@@ -51,23 +81,63 @@ impl OllamaConfig {
 pub struct AgentConfig {
     pub max_steps: usize,
     pub workspace_dir: PathBuf,
-    pub require_shell_approval: bool,
     #[serde(default = "default_max_context_messages")]
     pub max_context_messages: usize,
+    #[serde(default = "default_true")]
+    pub auto_apply: bool,
+    #[serde(default)]
+    pub approval_policy: ApprovalPolicyConfig,
+    #[serde(default = "default_shell_timeout_secs")]
+    pub shell_timeout_secs: u64,
+    #[serde(default = "default_auto_fix_retries")]
+    pub auto_fix_retries: usize,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct GuardrailsConfig {
     #[serde(default)]
     pub denied_commands: Vec<String>,
+    #[serde(default = "default_allowed_commands")]
+    pub allowed_commands: Vec<String>,
+    #[serde(default = "default_prompt_commands")]
+    pub prompt_commands: Vec<String>,
+    #[serde(default = "default_denied_paths")]
+    pub denied_paths: Vec<String>,
+    #[serde(default = "default_protected_paths")]
+    pub protected_paths: Vec<String>,
     #[serde(default)]
     pub mask_env_patterns: Vec<String>,
+}
+
+impl Default for GuardrailsConfig {
+    fn default() -> Self {
+        Self {
+            denied_commands: Vec::new(),
+            allowed_commands: default_allowed_commands(),
+            prompt_commands: default_prompt_commands(),
+            denied_paths: default_denied_paths(),
+            protected_paths: default_protected_paths(),
+            mask_env_patterns: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct StorageConfig {
     pub db_path: PathBuf,
     pub audit_log_path: PathBuf,
+    #[serde(default = "default_keep_runs")]
+    pub keep_runs: usize,
+    #[serde(default = "default_max_run_age_days")]
+    pub max_run_age_days: u64,
+    #[serde(default = "default_keep_backups")]
+    pub keep_backups: usize,
+    #[serde(default = "default_max_backup_age_days")]
+    pub max_backup_age_days: u64,
+    #[serde(default = "default_true")]
+    pub protect_unapplied_runs: bool,
+    #[serde(default)]
+    pub auto_prune: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -90,6 +160,72 @@ pub struct CouncilFileConfig {
     pub executor_prompt_path: PathBuf,
 }
 
+fn default_true() -> bool {
+    true
+}
+fn default_shell_timeout_secs() -> u64 {
+    300
+}
+fn default_auto_fix_retries() -> usize {
+    2
+}
+fn default_allowed_commands() -> Vec<String> {
+    [
+        "cargo check",
+        "cargo test",
+        "cargo build",
+        "cargo run",
+        "cargo clippy",
+        "cargo fmt",
+        "cargo bench",
+        "cargo doc",
+        "cargo --version",
+        "rustc --version",
+        "git status",
+        "git diff",
+        "git log",
+        "git branch",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+fn default_prompt_commands() -> Vec<String> {
+    [
+        "cargo add",
+        "cargo remove",
+        "cargo update",
+        "cargo clean",
+        "cargo new",
+        "cargo init",
+        "cargo tree",
+        "rustc",
+        "rustfmt",
+        "git add",
+        "git commit",
+        "git switch",
+        "git checkout",
+        "git restore",
+        "git stash",
+        "mkdir",
+        "dir",
+        "ls",
+        "type",
+        "cat",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+fn default_denied_paths() -> Vec<String> {
+    [".git", ".env", ".cargo", "data"]
+        .into_iter()
+        .map(String::from)
+        .collect()
+}
+fn default_protected_paths() -> Vec<String> {
+    ["readme.md"].into_iter().map(String::from).collect()
+}
 fn default_stream_idle_timeout_secs() -> u64 {
     604_800
 }
@@ -97,10 +233,10 @@ fn default_num_ctx() -> u32 {
     8192
 }
 fn default_num_predict() -> i32 {
-    1536
+    4096
 }
 fn default_repeat_penalty() -> f32 {
-    1.18
+    1.10
 }
 fn default_repeat_last_n() -> i32 {
     256
@@ -122,6 +258,18 @@ fn default_executor_prompt_path() -> PathBuf {
 }
 fn default_max_context_messages() -> usize {
     32
+}
+fn default_keep_runs() -> usize {
+    50
+}
+fn default_max_run_age_days() -> u64 {
+    30
+}
+fn default_keep_backups() -> usize {
+    10
+}
+fn default_max_backup_age_days() -> u64 {
+    30
 }
 
 impl AppConfig {
@@ -160,6 +308,10 @@ impl AppConfig {
             "ollama.repeat_penalty must be >= 1.0"
         );
         ensure!(self.agent.max_steps > 0, "agent.max_steps must be > 0");
+        ensure!(
+            self.agent.shell_timeout_secs > 0,
+            "agent.shell_timeout_secs must be > 0"
+        );
         Ok(())
     }
 }

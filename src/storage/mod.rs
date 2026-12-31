@@ -1,2 +1,11 @@
 pub mod audit;
+pub mod checkpoint;
 pub mod council_log;
+pub mod diff;
+pub mod hash;
+pub mod legacy_bridge;
+pub mod proposal_parser;
+pub mod retention;
+pub mod run_store;
+pub mod sqlite_index;
+pub mod types;

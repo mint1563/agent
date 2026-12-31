@@ -5,16 +5,24 @@ use crate::ollama::types::{FunctionSchema, ToolDefinition};
 use anyhow::{bail, Result};
 use serde_json::Value;
 
+#[derive(Clone)]
 pub struct ToolRegistry {
     policy: PolicyEngine,
     approval_mode: ApprovalMode,
+    shell_timeout_secs: u64,
 }
 
 impl ToolRegistry {
-    pub fn new(policy: PolicyEngine, approval_mode: ApprovalMode) -> Self {
+
+    pub fn with_shell_timeout(
+        policy: PolicyEngine,
+        approval_mode: ApprovalMode,
+        shell_timeout_secs: u64,
+    ) -> Self {
         Self {
             policy,
             approval_mode,
+            shell_timeout_secs: shell_timeout_secs.max(1),
         }
     }
 
@@ -49,7 +57,7 @@ impl ToolRegistry {
                 kind: "function".to_string(),
                 function: FunctionSchema {
                     name: "run_shell".to_string(),
-                    description: "Run a shell command inside the workspace.".to_string(),
+                    description: "Run a whitelisted shell command inside the workspace.".to_string(),
                     parameters: shell_tool::run_shell_schema(),
                 },
             },
@@ -60,10 +68,16 @@ impl ToolRegistry {
         let args = normalize_arguments(raw_args)?;
         match name {
             "read_file" => fs_tool::exec_read_file(&self.policy, args),
-            "write_file" => fs_tool::exec_write_file(&self.policy, args),
+            "write_file" => fs_tool::exec_write_file(&self.policy, self.approval_mode, args),
             "list_dir" => fs_tool::exec_list_dir(&self.policy, args),
             "run_shell" => {
-                shell_tool::exec_run_shell(&self.policy, self.approval_mode, args).await
+                shell_tool::exec_run_shell(
+                    &self.policy,
+                    self.approval_mode,
+                    self.shell_timeout_secs,
+                    args,
+                )
+                .await
             }
             other => bail!("unknown tool: {other}"),
         }

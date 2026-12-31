@@ -1,87 +1,26 @@
 mod agent;
+mod cli;
 mod config;
 mod guardrails;
 mod ollama;
 mod storage;
 mod tools;
 
-use agent::council::{self, CouncilConfig};
-use agent::loop_runner::AgentRunner;
-use anyhow::{bail, Result};
-use clap::{Parser, Subcommand};
+use agent::orchestrator::{
+    build_policy_engine, execute_run_or_resume, maybe_run_auto_prune, RunInvocation,
+};
+use anyhow::Result;
+use clap::Parser;
+use cli::{Cli, Commands, LogCommands};
 use config::AppConfig;
-use guardrails::approval::ApprovalMode;
-use guardrails::policy::PolicyEngine;
+use guardrails::policy::{CommandDecision, PolicyEngine, WriteDecision};
 use ollama::client::OllamaClient;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 use storage::audit::AuditLogger;
-use storage::council_log::CouncilLogStore;
+use storage::retention;
+use storage::run_store::{RunListEntry, RunStore};
 use tools::registry::ToolRegistry;
 use tracing_subscriber::EnvFilter;
-
-#[derive(Parser)]
-#[command(name = "ollama-agent-rs")]
-struct Cli {
-    #[arg(short, long, default_value = "config.toml")]
-    config: PathBuf,
-
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    /// List locally available Ollama models
-    Models,
-    /// Run the agent on a task
-    Run {
-        task: String,
-        #[arg(long, default_value_t = false)]
-        allow_shell: bool,
-        #[arg(long, default_value_t = false)]
-        council: bool,
-        #[arg(long, default_value_t = false)]
-        apply: bool,
-        /// Disable live token streaming and print each turn after completion
-        #[arg(long, default_value_t = false)]
-        no_stream: bool,
-    },
-    /// Inspect or apply saved council meeting logs
-    Logs {
-        #[command(subcommand)]
-        action: LogCommands,
-    },
-}
-
-#[derive(Subcommand)]
-enum LogCommands {
-    /// List saved meeting IDs (newest first)
-    List,
-    /// Show a meeting log in Markdown (`latest` supported)
-    Show {
-        #[arg(default_value = "latest")]
-        id: String,
-    },
-    /// Apply file edits / commands from a saved meeting (`latest` supported)
-    Apply {
-        #[arg(default_value = "latest")]
-        id: String,
-        #[arg(long, default_value_t = false)]
-        allow_shell: bool,
-        #[arg(long, default_value_t = false)]
-        force: bool,
-    },
-}
-
-fn resolve_approval_mode(require_shell_approval: bool, allow_shell: bool) -> ApprovalMode {
-    match (require_shell_approval, allow_shell) {
-        (true, false) => ApprovalMode::Deny,
-        (true, true) => ApprovalMode::Prompt,
-        (false, false) => ApprovalMode::Prompt,
-        (false, true) => ApprovalMode::Allow,
-    }
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -93,6 +32,13 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     let cfg = AppConfig::load(&cli.config)?;
+
+    if let Commands::Policy { check, check_write } = &cli.command {
+        let policy = build_policy_engine(&cfg, &cli.config)?;
+        print_policy_inspection(&policy, check.as_deref(), check_write.as_deref())?;
+        return Ok(());
+    }
+
     let client = OllamaClient::with_stream_idle_timeout(
         &cfg.ollama.base_url,
         cfg.ollama.timeout_secs,
@@ -101,169 +47,258 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Commands::Models => {
-            let models = client.list_models().await?;
-            for m in models {
+            for m in client.list_models().await? {
                 println!("{m}");
             }
         }
+        Commands::Policy { .. } => unreachable!(),
         Commands::Run {
             task,
-            allow_shell,
+            resume,
+            shell,
             council,
-            apply,
+            no_council,
+            apply_opts,
             no_stream,
         } => {
-            let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
-            let approval = resolve_approval_mode(cfg.agent.require_shell_approval, allow_shell);
-            let registry = ToolRegistry::new(policy.clone(), approval);
-            let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
-            let stream = !no_stream;
-
-            if council || cfg.council.enabled {
-                let workspace_ctx = build_workspace_context(&policy, &task);
-                let c_cfg = CouncilConfig {
-                    rounds: cfg.council.rounds,
-                    planner_model: cfg
-                        .council
-                        .planner_model
-                        .clone()
-                        .unwrap_or_else(|| cfg.ollama.model.clone()),
-                    reviewer_model: cfg
-                        .council
-                        .reviewer_model
-                        .clone()
-                        .unwrap_or_else(|| cfg.ollama.model.clone()),
-                    executor_model: cfg
-                        .council
-                        .executor_model
-                        .clone()
-                        .unwrap_or_else(|| cfg.ollama.model.clone()),
-                    options: cfg.ollama.model_options(),
-                    stream,
-                    planner_prompt: council::load_prompt_or_default(
-                        &cfg.council.planner_prompt_path,
-                        "You are a concise planner.",
-                    ),
-                    reviewer_prompt: council::load_prompt_or_default(
-                        &cfg.council.reviewer_prompt_path,
-                        "Review the plan. Start with APPROVED if good.",
-                    ),
-                    executor_prompt: council::load_prompt_or_default(
-                        &cfg.council.executor_prompt_path,
-                        "Summarize the final answer in Japanese.",
-                    ),
-                };
-
-                let meeting_id = CouncilLogStore::new_id();
-                let created_at = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-
-                let mut log = council::run_council_with_log(
-                    &client,
-                    &c_cfg,
-                    &workspace_ctx,
-                    &task,
-                    &meeting_id,
-                    created_at,
-                )
-                .await?;
-
-                log.proposals = council::apply_proposals_from_text(
-                    &registry,
-                    Some(&audit),
-                    apply,
-                    &log.final_summary,
-                )
-                .await;
-
-                if apply && !log.proposals.is_empty() {
-                    println!("\n------------------------------------------------------------");
-                    println!("[Applied Proposals]");
-                    println!("------------------------------------------------------------");
-                    for p in &log.proposals {
-                        println!(
-                            "- [{}] {} (applied={}) -> {}",
-                            p.kind, p.target, p.applied, p.result
-                        );
-                    }
-                }
-
-                let store = CouncilLogStore::new(&cfg.storage.db_path)?;
-                let saved_dir = store.save(&log)?;
-
-                println!("\n============================================================");
-                println!("[meeting log saved: {}]", saved_dir.display());
-                if !log.proposals.is_empty() && !apply {
-                    println!(
-                        "[{}件の未適用提案があります] 確認: `cargo run -- logs show {}` / 適用: `cargo run -- logs apply {}`",
-                        log.proposals.len(),
-                        log.id,
-                        log.id
-                    );
-                }
-                println!("============================================================");
-            } else {
-                let runner = AgentRunner::new(cfg, client, registry);
-                let _ = runner.run(&task, stream).await?;
-            }
+            execute_run_or_resume(
+                &cfg,
+                &cli.config,
+                &client,
+                RunInvocation {
+                    task,
+                    resume_target: resume,
+                    approval_mode: shell.resolve_mode(&cfg),
+                    council,
+                    no_council,
+                    should_apply: apply_opts.should_apply(&cfg),
+                    auto_fix_retries: apply_opts.auto_fix_retries(&cfg),
+                    no_stream,
+                },
+            )
+            .await?;
+            maybe_run_auto_prune(&cfg);
+        }
+        Commands::Resume {
+            id,
+            note,
+            shell,
+            apply_opts,
+            no_stream,
+        } => {
+            execute_run_or_resume(
+                &cfg,
+                &cli.config,
+                &client,
+                RunInvocation {
+                    task: note,
+                    resume_target: Some(id),
+                    approval_mode: shell.resolve_mode(&cfg),
+                    council: false,
+                    no_council: false,
+                    should_apply: apply_opts.should_apply(&cfg),
+                    auto_fix_retries: apply_opts.auto_fix_retries(&cfg),
+                    no_stream,
+                },
+            )
+            .await?;
+            maybe_run_auto_prune(&cfg);
         }
         Commands::Logs { action } => {
-            let store = CouncilLogStore::new(&cfg.storage.db_path)?;
-            match action {
-                LogCommands::List => {
-                    for id in store.list_ids()? {
-                        println!("{id}");
-                    }
-                }
-                LogCommands::Show { id } => {
-                    println!("{}", store.load_markdown(&id)?);
-                }
-                LogCommands::Apply {
-                    id,
-                    allow_shell,
-                    force,
-                } => {
-                    let mut log = store.load(&id)?;
-                    if log.proposals.iter().any(|p| p.applied) && !force {
-                        bail!(
-                            "{} には適用済みの提案があります。再適用する場合は `--force` を付けてください。",
-                            log.id
-                        );
-                    }
+            handle_logs_command(&cfg, &cli.config, action).await?;
+        }
+    }
 
-                    let policy = PolicyEngine::new(&cfg.agent.workspace_dir, &cfg.guardrails)?;
-                    let approval =
-                        resolve_approval_mode(cfg.agent.require_shell_approval, allow_shell);
-                    let registry = ToolRegistry::new(policy, approval);
-                    let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
+    Ok(())
+}
 
-                    let proposals = council::apply_proposals_from_text(
-                        &registry,
-                        Some(&audit),
-                        true,
-                        &log.final_summary,
-                    )
-                    .await;
+async fn handle_logs_command(
+    cfg: &AppConfig,
+    config_path: &Path,
+    action: LogCommands,
+) -> Result<()> {
+    if let LogCommands::Prune(prune_args) = action {
+        {
+            let _ = RunStore::new(&cfg.storage.db_path)?;
+        }
+        let opts = prune_args.to_prune_options(&cfg.storage);
+        let plan = retention::build_prune_plan(&cfg.storage, &opts)?;
+        print!(
+            "{}",
+            retention::render_prune_plan(&plan, &opts, prune_args.execute)
+        );
 
-                    if proposals.is_empty() {
-                        println!(
-                            "{} には適用可能な `file:` / `cmd` ブロックがありません。",
-                            log.id
-                        );
-                    } else {
-                        for p in &proposals {
-                            println!(
-                                "[{}] {} (applied={}) -> {}",
-                                p.kind, p.target, p.applied, p.result
-                            );
-                        }
-                        log.proposals = proposals;
-                        let saved_dir = store.save(&log)?;
-                        println!("[updated meeting log: {}]", saved_dir.display());
-                    }
-                }
+        if prune_args.execute && !plan.candidates.is_empty() {
+            let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
+            let summary =
+                retention::execute_prune(&plan, &cfg.storage, opts.vacuum, Some(&audit))?;
+            println!(
+                "\n[Prune Completed] runs_removed={}, backups_removed={}, legacy_removed={}, orphan_tasks_cleaned={}, vacuumed={}, freed={}",
+                summary.removed_runs,
+                summary.removed_backups,
+                summary.removed_legacy,
+                summary.orphan_tasks_removed,
+                summary.vacuumed,
+                retention::format_bytes(summary.freed_bytes)
+            );
+        }
+        return Ok(());
+    }
+
+    let store = RunStore::new(&cfg.storage.db_path)?;
+    match action {
+        LogCommands::List { status, limit } => {
+            let entries = store.list_entries(status.as_deref(), limit)?;
+            if entries.is_empty() {
+                println!("条件に一致する実行ログはありません。");
+            } else {
+                print_run_entries(&entries);
+            }
+        }
+        LogCommands::Search { query, limit } => {
+            let entries = store.search_entries(&query, limit)?;
+            if entries.is_empty() {
+                println!("`{query}` に一致する実行ログは見つかりませんでした。");
+            } else {
+                println!("[SQLite Search: `{query}` ({} hits)]", entries.len());
+                print_run_entries(&entries);
+            }
+        }
+        LogCommands::Stats => {
+            let s = store.db_stats()?;
+            println!("SQLite Index : {}", s.db_path);
+            println!("Tasks        : {}", s.tasks_total);
+            println!(
+                "Runs         : {} (completed={}, failed={}, running={}, legacy={})",
+                s.runs_total, s.runs_completed, s.runs_failed, s.runs_running, s.runs_legacy
+            );
+            println!("Steps/Turns  : {}", s.steps_total);
+            println!(
+                "Proposals    : {}/{} applied",
+                s.proposals_applied, s.proposals_total
+            );
+            println!("Artifacts    : {}", s.artifacts_total);
+        }
+        LogCommands::Show { id } => {
+            println!("{}", store.load_markdown(&id)?);
+        }
+        LogCommands::Diff { id } => {
+            let policy = build_policy_engine(cfg, config_path)?;
+            print!("{}", store.render_diffs(&id, &policy)?);
+        }
+        LogCommands::Apply { id, shell, force } => {
+            let policy = build_policy_engine(cfg, config_path)?;
+            let approval = shell.resolve_mode(cfg);
+            let registry = ToolRegistry::with_shell_timeout(
+                policy.clone(),
+                approval,
+                cfg.agent.shell_timeout_secs,
+            );
+            let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
+            let outcome = store
+                .apply_by_id(&id, &policy, &registry, Some(&audit), force)
+                .await?;
+            for line in &outcome.lines {
+                println!("{line}");
+            }
+            println!("[updated run log: {}]", outcome.saved_dir.display());
+        }
+        LogCommands::Rollback { id, force } => {
+            let policy = build_policy_engine(cfg, config_path)?;
+            let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
+            let (saved_dir, lines) = store.rollback_by_id(&id, &policy, Some(&audit), force)?;
+            for line in &lines {
+                println!("{line}");
+            }
+            println!("[updated run log: {}]", saved_dir.display());
+        }
+        LogCommands::Prune(_) => unreachable!(),
+    }
+
+    Ok(())
+}
+
+fn print_policy_inspection(
+    policy: &PolicyEngine,
+    check_cmd: Option<&str>,
+    check_write: Option<&str>,
+) -> Result<()> {
+    policy.verify_config_seal()?;
+    let sum = policy.summary();
+
+    if check_cmd.is_none() && check_write.is_none() {
+        println!("=== Dual-Layer Security & 3-Tier Whitelist Policy ===");
+        println!("Workspace Root : {}", sum.workspace_root);
+        if let (Some(p), Some(h)) = (&sum.sealed_config_path, &sum.sealed_config_sha256) {
+            println!("Layer-1 Config Seal : {p} (sha256={h})");
+        }
+        println!(
+            "Layer-1 Immutable Write-Locked Roots ({} items):",
+            sum.immutable_locked_paths.len()
+        );
+        for item in &sum.immutable_locked_paths {
+            println!("  - {item}");
+        }
+        println!(
+            "\nLayer-2 Effective Tier-1 Auto-Approved Whitelist ({} rules):",
+            sum.tier1_auto_commands.len()
+        );
+        println!("  {}", sum.tier1_auto_commands.join(", "));
+        println!(
+            "\nLayer-2 Effective Tier-2 Manual-Approval [y/N] Whitelist ({} rules):",
+            sum.tier2_prompt_commands.len()
+        );
+        println!("  {}", sum.tier2_prompt_commands.join(", "));
+        println!(
+            "\nTier-3 Immediate Block : All non-whitelisted commands (default-deny), hard denylist, shell operators (| > < ; $ % `), and outside-workspace paths."
+        );
+        if !sum.rejected_config_commands.is_empty() {
+            println!("\n[Layer-2 Ceiling Warnings — Ignored/Demoted config.toml entries]:");
+            for r in &sum.rejected_config_commands {
+                println!("  ! {r}");
+            }
+        }
+    }
+
+    if let Some(cmd) = check_cmd {
+        match policy.evaluate_command(cmd) {
+            CommandDecision::AutoApproved { matched_rules } => {
+                println!(
+                    "[Command Check] `{cmd}`\n  -> TIER 1: AUTO-APPROVED (whitelist: {})",
+                    matched_rules.join(", ")
+                );
+            }
+            CommandDecision::NeedsApproval {
+                reason,
+                matched_rules,
+            } => {
+                println!(
+                    "[Command Check] `{cmd}`\n  -> TIER 2: MANUAL APPROVAL [y/N] ({reason}; whitelist: {})",
+                    matched_rules.join(", ")
+                );
+            }
+            CommandDecision::Denied(reason) => {
+                println!("[Command Check] `{cmd}`\n  -> TIER 3: BLOCKED IMMEDIATELY ({reason})");
+            }
+        }
+    }
+
+    if let Some(path) = check_write {
+        match policy.evaluate_write(path, "") {
+            Ok((resolved, WriteDecision::AutoApproved)) => {
+                println!(
+                    "[Write Check] `{path}` ({})\n  -> TIER 1: AUTO-APPROVED",
+                    resolved.display()
+                );
+            }
+            Ok((resolved, WriteDecision::NeedsApproval(reason))) => {
+                println!(
+                    "[Write Check] `{path}` ({})\n  -> TIER 2: MANUAL APPROVAL [y/N] ({reason})",
+                    resolved.display()
+                );
+            }
+            Err(err) => {
+                println!("[Write Check] `{path}`\n  -> TIER 3: BLOCKED IMMEDIATELY ({err})");
             }
         }
     }
@@ -271,77 +306,24 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn build_workspace_context(policy: &PolicyEngine, task: &str) -> String {
-    let root = policy.workspace_root();
-    let mut files = Vec::new();
-    collect_workspace_files(root, root, 0, &mut files);
-    files.sort();
-
-    let os_hint = if cfg!(target_os = "windows") {
-        "windows (cmd.exe)"
-    } else {
-        std::env::consts::OS
-    };
-
-    let mut ctx = String::new();
-    ctx.push_str(&format!("Runtime OS: {os_hint}\nWorkspace files:\n"));
-    for f in files.iter().take(80) {
-        ctx.push_str(&format!("- {f}\n"));
-    }
-
-    let cargo = std::fs::read_to_string(root.join("Cargo.toml"))
-        .unwrap_or_default()
-        .lines()
-        .take(50)
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !cargo.is_empty() {
-        ctx.push_str(&format!("\nCargo.toml (head):\n{cargo}\n"));
-    }
-
-    // タスク文字列で言及されている既存ファイル（最大3件・各150行まで）を添付
-    let mut attached = 0usize;
-    for rel in &files {
-        if rel == "Cargo.toml" || attached >= 3 {
-            continue;
-        }
-        let file_name = Path::new(rel)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        if task.contains(rel.as_str()) || (!file_name.is_empty() && task.contains(file_name)) {
-            if let Ok(raw) = std::fs::read_to_string(root.join(rel)) {
-                let snippet: String = raw.lines().take(150).collect::<Vec<_>>().join("\n");
-                let masked = policy.mask_secrets(&snippet);
-                ctx.push_str(&format!("\nFile `{rel}` (head):\n{masked}\n"));
-                attached += 1;
-            }
-        }
-    }
-
-    ctx
-}
-
-fn collect_workspace_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
-    if depth > 3 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if matches!(name.as_str(), ".git" | "target" | "data")
-            || (name.starts_with("project_bundle") && name.ends_with(".txt"))
-            || (name.starts_with("apply_updates") && (name.ends_with(".sh") || name.ends_with(".ps1")))
-        {
-            continue;
-        }
-        if path.is_dir() {
-            collect_workspace_files(root, &path, depth + 1, out);
-        } else if let Ok(rel) = path.strip_prefix(root) {
-            out.push(rel.to_string_lossy().replace('\\', "/"));
-        }
+fn print_run_entries(entries: &[RunListEntry]) {
+    for e in entries {
+        let task_preview: String = e.task.replace('\n', " ").chars().take(44).collect();
+        let resume_tag = if e.resume_count > 0 {
+            format!(" r={}", e.resume_count)
+        } else {
+            String::new()
+        };
+        println!(
+            "{:<20} [{:<9} | {:<10}] turns={:<2} proposals={}/{}{}  {}",
+            e.id,
+            e.status,
+            e.mode,
+            e.turn_count,
+            e.proposal_applied,
+            e.proposal_total,
+            resume_tag,
+            task_preview
+        );
     }
 }

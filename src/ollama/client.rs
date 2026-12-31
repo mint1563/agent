@@ -37,9 +37,6 @@ struct StreamChunk {
 }
 
 impl OllamaClient {
-    pub fn new(base_url: impl Into<String>, timeout_secs: u64) -> Result<Self> {
-        Self::with_stream_idle_timeout(base_url, timeout_secs, timeout_secs)
-    }
 
     pub fn with_stream_idle_timeout(
         base_url: impl Into<String>,
@@ -83,6 +80,7 @@ impl OllamaClient {
                 "repetition detected in non-stream response; truncating repeated tail"
             );
             parsed.message.content.truncate(cutoff);
+            parsed.truncated_by_repetition = true;
         }
 
         debug!(
@@ -115,12 +113,7 @@ impl OllamaClient {
             .context("ollama returned non-2xx status")?;
 
         let mut buffer: Vec<u8> = Vec::new();
-        let mut role = String::from("assistant");
-        let mut full_content = String::new();
-        let mut tool_calls = Vec::new();
-        let mut last_done = false;
-        let mut prompt_eval_count = None;
-        let mut eval_count = None;
+        let mut acc = StreamAccumulator::new();
         let mut last_checked_len = 0usize;
         let mut aborted_by_repetition = false;
 
@@ -142,32 +135,23 @@ impl OllamaClient {
             while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
                 let line_bytes: Vec<u8> = buffer.drain(..=pos).collect();
                 let line = String::from_utf8_lossy(&line_bytes);
-                apply_stream_line(
-                    &line,
-                    &mut role,
-                    &mut full_content,
-                    &mut tool_calls,
-                    &mut last_done,
-                    &mut prompt_eval_count,
-                    &mut eval_count,
-                    &mut on_chunk,
-                )?;
+                acc.apply_line(&line, &mut on_chunk)?;
 
-                let grown = full_content.len().saturating_sub(last_checked_len);
+                let grown = acc.full_content.len().saturating_sub(last_checked_len);
                 if grown >= 24
-                    || full_content.ends_with('\n')
-                    || full_content.ends_with('。')
+                    || acc.full_content.ends_with('\n')
+                    || acc.full_content.ends_with('。')
                 {
-                    last_checked_len = full_content.len();
-                    if let Some(cutoff) = find_repetition_cutoff(&full_content, false) {
+                    last_checked_len = acc.full_content.len();
+                    if let Some(cutoff) = find_repetition_cutoff(&acc.full_content, false) {
                         warn!(
-                            original_bytes = full_content.len(),
+                            original_bytes = acc.full_content.len(),
                             cutoff_bytes = cutoff,
                             "intra-turn repetition loop detected; aborting stream early"
                         );
-                        full_content.truncate(cutoff);
+                        acc.full_content.truncate(cutoff);
                         aborted_by_repetition = true;
-                        last_done = true;
+                        acc.last_done = true;
                         break 'stream;
                     }
                 }
@@ -176,18 +160,9 @@ impl OllamaClient {
 
         if !aborted_by_repetition && !buffer.is_empty() {
             let rem = String::from_utf8_lossy(&buffer);
-            apply_stream_line(
-                &rem,
-                &mut role,
-                &mut full_content,
-                &mut tool_calls,
-                &mut last_done,
-                &mut prompt_eval_count,
-                &mut eval_count,
-                &mut on_chunk,
-            )?;
-            if let Some(cutoff) = find_repetition_cutoff(&full_content, true) {
-                full_content.truncate(cutoff);
+            acc.apply_line(&rem, &mut on_chunk)?;
+            if let Some(cutoff) = find_repetition_cutoff(&acc.full_content, true) {
+                acc.full_content.truncate(cutoff);
                 aborted_by_repetition = true;
             }
         }
@@ -198,25 +173,13 @@ impl OllamaClient {
             on_chunk("\n\n[反復ループを検知したため、このターンの生成を自動停止し重複分を除去しました]\n");
         }
 
-        let final_resp = ChatResponse {
-            message: Message {
-                role,
-                content: full_content,
-                tool_calls: if tool_calls.is_empty() {
-                    None
-                } else {
-                    Some(tool_calls)
-                },
-            },
-            done: last_done,
-            prompt_eval_count,
-            eval_count,
-        };
+        let final_resp = acc.into_response(aborted_by_repetition);
 
         debug!(
             done = final_resp.done,
             prompt_eval_count = ?final_resp.prompt_eval_count,
             eval_count = ?final_resp.eval_count,
+            truncated_by_repetition = final_resp.truncated_by_repetition,
             "completed ollama chat stream"
         );
 
@@ -241,52 +204,82 @@ impl OllamaClient {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_stream_line<F>(
-    line: &str,
-    role: &mut String,
-    full_content: &mut String,
-    tool_calls: &mut Vec<ToolCall>,
-    last_done: &mut bool,
-    prompt_eval_count: &mut Option<u64>,
-    eval_count: &mut Option<u64>,
-    on_chunk: &mut F,
-) -> Result<()>
-where
-    F: FnMut(&str),
-{
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    let part: StreamChunk = serde_json::from_str(trimmed)
-        .with_context(|| format!("failed to decode streamed ChatResponse line: {trimmed}"))?;
+struct StreamAccumulator {
+    role: String,
+    full_content: String,
+    tool_calls: Vec<ToolCall>,
+    last_done: bool,
+    prompt_eval_count: Option<u64>,
+    eval_count: Option<u64>,
+}
 
-    if let Some(err) = part.error {
-        bail!("ollama stream error: {err}");
-    }
-    if let Some(msg) = part.message {
-        if !msg.role.is_empty() {
-            *role = msg.role;
-        }
-        if !msg.content.is_empty() {
-            on_chunk(&msg.content);
-            full_content.push_str(&msg.content);
-        }
-        if let Some(calls) = msg.tool_calls {
-            tool_calls.extend(calls);
+impl StreamAccumulator {
+    fn new() -> Self {
+        Self {
+            role: String::from("assistant"),
+            full_content: String::new(),
+            tool_calls: Vec::new(),
+            last_done: false,
+            prompt_eval_count: None,
+            eval_count: None,
         }
     }
-    if part.done {
-        *last_done = true;
+
+    fn apply_line<F>(&mut self, line: &str, on_chunk: &mut F) -> Result<()>
+    where
+        F: FnMut(&str),
+    {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let part: StreamChunk = serde_json::from_str(trimmed)
+            .with_context(|| format!("failed to decode streamed ChatResponse line: {trimmed}"))?;
+
+        if let Some(err) = part.error {
+            bail!("ollama stream error: {err}");
+        }
+        if let Some(msg) = part.message {
+            if !msg.role.is_empty() {
+                self.role = msg.role;
+            }
+            if !msg.content.is_empty() {
+                on_chunk(&msg.content);
+                self.full_content.push_str(&msg.content);
+            }
+            if let Some(calls) = msg.tool_calls {
+                self.tool_calls.extend(calls);
+            }
+        }
+        if part.done {
+            self.last_done = true;
+        }
+        if part.prompt_eval_count.is_some() {
+            self.prompt_eval_count = part.prompt_eval_count;
+        }
+        if part.eval_count.is_some() {
+            self.eval_count = part.eval_count;
+        }
+        Ok(())
     }
-    if part.prompt_eval_count.is_some() {
-        *prompt_eval_count = part.prompt_eval_count;
+
+    fn into_response(self, truncated_by_repetition: bool) -> ChatResponse {
+        ChatResponse {
+            message: Message {
+                role: self.role,
+                content: self.full_content,
+                tool_calls: if self.tool_calls.is_empty() {
+                    None
+                } else {
+                    Some(self.tool_calls)
+                },
+            },
+            done: self.last_done,
+            prompt_eval_count: self.prompt_eval_count,
+            eval_count: self.eval_count,
+            truncated_by_repetition,
+        }
     }
-    if part.eval_count.is_some() {
-        *eval_count = part.eval_count;
-    }
-    Ok(())
 }
 
 fn find_repetition_cutoff(text: &str, include_last_incomplete_line: bool) -> Option<usize> {

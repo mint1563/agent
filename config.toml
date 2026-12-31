@@ -5,24 +5,73 @@ timeout_secs = 604800
 stream_idle_timeout_secs = 604800
 temperature = 0.2
 num_ctx = 8192
-num_predict = 1536
-repeat_penalty = 1.18
+num_predict = 4096
+repeat_penalty = 1.10
 repeat_last_n = 256
 top_p = 0.9
 
 [agent]
 max_steps = 12
 workspace_dir = "."
-require_shell_approval = true
 max_context_messages = 32
+auto_apply = true
+approval_policy = "auto_safe"
+shell_timeout_secs = 300
+auto_fix_retries = 2
 
 [guardrails]
 denied_commands = ["rm -rf /", "mkfs", "dd ", "shutdown", "reboot"]
 mask_env_patterns = ["API_KEY", "SECRET", "TOKEN", "PASSWORD"]
+allowed_commands = [
+    "cargo check",
+    "cargo test",
+    "cargo build",
+    "cargo run",
+    "cargo clippy",
+    "cargo fmt",
+    "cargo bench",
+    "cargo doc",
+    "cargo --version",
+    "rustc --version",
+    "git status",
+    "git diff",
+    "git log",
+    "git branch",
+]
+denied_paths = [".git", ".env", ".cargo", "data"]
+protected_paths = ["readme.md"]
+prompt_commands = [
+    "cargo add",
+    "cargo remove",
+    "cargo update",
+    "cargo clean",
+    "cargo new",
+    "cargo init",
+    "cargo tree",
+    "rustc",
+    "rustfmt",
+    "git add",
+    "git commit",
+    "git switch",
+    "git checkout",
+    "git restore",
+    "git stash",
+    "mkdir",
+    "dir",
+    "ls",
+    "type",
+    "cat",
+]
 
 [storage]
 db_path = "./data/agent.sqlite"
 audit_log_path = "./data/audit.jsonl"
+keep_runs = 50
+max_run_age_days = 30
+keep_backups = 10
+max_backup_age_days = 30
+protect_unapplied_runs = true
+auto_prune = false
 
 [council]
 enabled = true

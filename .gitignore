@@ -3,7 +3,7 @@
 **/*.rs.bk
 *.pdb
 
-# Agent runtime data, meeting logs, backups, SQLite & audit logs
+# Agent runtime data, run logs, meeting logs, backups, SQLite & audit logs
 /data/
 *.sqlite
 *.sqlite-shm
@@ -17,10 +17,13 @@
 *.local.toml
 
 # Temporary bundle & update helper files
+/old_update/
 project_bundle*.txt
 agent_project*.zip
 apply_updates*.sh
 apply_updates*.ps1
+apply_phase*.ps1
+apply_fence*.ps1
 
 # OS & editor metadata
 .DS_Store
