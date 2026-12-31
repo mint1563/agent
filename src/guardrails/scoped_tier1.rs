@@ -61,6 +61,17 @@ pub struct ScopedFingerprint {
     pub input_sha256: String,
 }
 
+/// GUI や管理画面から Tier-1 降格済みレコードを閲覧・取り消しするためのエントリ情報
+#[derive(Debug, Clone)]
+pub struct ApprovalGrantEntry {
+    pub scoped_site_id: String,
+    pub code_sha256: String,
+    pub input_sha256: String,
+    pub workspace_root: String,
+    pub summary: String,
+    pub approved_at_unix_secs: u64,
+}
+
 /// ワークスペース外の保護領域に保持する承認レコードストア
 #[derive(Debug, Clone)]
 pub struct ApprovalGrantStore {
@@ -107,7 +118,8 @@ impl ApprovalGrantStore {
     }
 
     pub fn db_path_display(&self) -> String {
-        self.db_path.display().to_string()
+        let raw = self.db_path.display().to_string();
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
     }
 
     fn open_conn(&self) -> Result<Connection> {
@@ -192,6 +204,78 @@ impl ApprovalGrantStore {
         )?;
         Ok(())
     }
+
+    /// Tier-1 に降格済みの承認レコード一覧を取得する（`workspace_root` 指定時はそのワークスペースのみ）
+    pub fn list_grants(
+        &self,
+        workspace_root: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ApprovalGrantEntry>> {
+        let conn = self.open_conn()?;
+        let cap = limit.max(1) as i64;
+        let mut out = Vec::new();
+
+        if let Some(ws) = workspace_root {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT scoped_site_id, code_sha256, input_sha256, workspace_root, summary, approved_at
+                FROM tier1_approvals
+                WHERE workspace_root = ?1
+                ORDER BY approved_at DESC, scoped_site_id ASC
+                LIMIT ?2
+                "#,
+            )?;
+            let rows = stmt.query_map(params![ws, cap], map_grant_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT scoped_site_id, code_sha256, input_sha256, workspace_root, summary, approved_at
+                FROM tier1_approvals
+                ORDER BY approved_at DESC, scoped_site_id ASC
+                LIMIT ?1
+                "#,
+            )?;
+            let rows = stmt.query_map(params![cap], map_grant_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 指定した Tier-1 降格レコードを取り消し、次回実行時に再び Tier-2（人の手による確認）へ戻す
+    pub fn revoke_grant(
+        &self,
+        scoped_site_id: &str,
+        code_sha256: &str,
+        input_sha256: &str,
+    ) -> Result<bool> {
+        let conn = self.open_conn()?;
+        let affected = conn.execute(
+            r#"
+            DELETE FROM tier1_approvals
+            WHERE scoped_site_id = ?1
+              AND code_sha256 = ?2
+              AND input_sha256 = ?3
+            "#,
+            params![scoped_site_id, code_sha256, input_sha256],
+        )?;
+        Ok(affected > 0)
+    }
+}
+
+fn map_grant_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalGrantEntry> {
+    Ok(ApprovalGrantEntry {
+        scoped_site_id: row.get::<_, String>(0)?,
+        code_sha256: row.get::<_, String>(1)?,
+        input_sha256: row.get::<_, String>(2)?,
+        workspace_root: row.get::<_, String>(3)?,
+        summary: row.get::<_, String>(4)?,
+        approved_at_unix_secs: row.get::<_, i64>(5)?.max(0) as u64,
+    })
 }
 
 /// 対象クレート（およびローカル path 依存クレート）の全ソースツリーから決定論的ハッシュを算出する

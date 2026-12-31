@@ -1,27 +1,19 @@
-mod agent;
-mod cli;
-mod config;
-mod guardrails;
-mod ollama;
-mod storage;
-mod tools;
-
-use agent::orchestrator::{
-    build_policy_engine, execute_run_or_resume, maybe_run_auto_prune, RunInvocation,
-};
-use agent::swarm::{execute_swarm, SwarmInvocation};
 use anyhow::Result;
 use clap::Parser;
-use cli::{Cli, Commands, LogCommands};
-use config::{AppConfig, SwarmConfig};
-use guardrails::policy::{CommandDecision, PolicyEngine, WriteDecision};
-use guardrails::scoped_tier1::ApprovalGrantStore;
-use ollama::client::OllamaClient;
+use ollama_agent_rs::agent::orchestrator::{
+    build_policy_engine, execute_run_or_resume, maybe_run_auto_prune, RunInvocation,
+};
+use ollama_agent_rs::agent::swarm::{execute_swarm, SwarmInvocation};
+use ollama_agent_rs::build_ollama_client;
+use ollama_agent_rs::cli::{Cli, Commands, LogCommands};
+use ollama_agent_rs::config::{AppConfig, SwarmConfig};
+use ollama_agent_rs::guardrails::policy::{CommandDecision, PolicyEngine, WriteDecision};
+use ollama_agent_rs::guardrails::scoped_tier1::ApprovalGrantStore;
+use ollama_agent_rs::storage::audit::AuditLogger;
+use ollama_agent_rs::storage::retention;
+use ollama_agent_rs::storage::run_store::{RunListEntry, RunStore};
+use ollama_agent_rs::tools::registry::ToolRegistry;
 use std::path::Path;
-use storage::audit::AuditLogger;
-use storage::retention;
-use storage::run_store::{RunListEntry, RunStore};
-use tools::registry::ToolRegistry;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -46,11 +38,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let client = OllamaClient::with_stream_idle_timeout(
-        &cfg.ollama.base_url,
-        cfg.ollama.timeout_secs,
-        cfg.ollama.stream_idle_timeout_secs,
-    )?;
+    let client = build_ollama_client(&cfg)?;
 
     match cli.command {
         Commands::Models => {
@@ -281,7 +269,15 @@ fn print_policy_inspection(
         println!("=== Dual-Layer Security & Scoped Tier-1 Demotion Policy ===");
         println!("Workspace Root : {}", sum.workspace_root);
         if let Ok(gs) = ApprovalGrantStore::default_outside_workspace(policy.workspace_root()) {
-            println!("Outside-WS Tier-1 Approval DB : {}", gs.db_path_display());
+            let grant_count = gs
+                .list_grants(Some(&sum.workspace_root), 10_000)
+                .map(|v| v.len())
+                .unwrap_or(0);
+            println!(
+                "Outside-WS Tier-1 Approval DB : {} (active Tier-1 grants: {})",
+                gs.db_path_display(),
+                grant_count
+            );
         }
         println!(
             "Swarm Runtime  : workers={}..={}, ollama_concurrency={}, max_subtasks_per_goal={}",

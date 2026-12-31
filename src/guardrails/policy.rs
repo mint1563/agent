@@ -13,12 +13,14 @@ use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use tracing::{debug, warn};
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteDecision {
     AutoApproved,
     NeedsApproval(String),
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandDecision {
     AutoApproved {
@@ -190,6 +192,25 @@ impl PolicyEngine {
         })
     }
 
+    /// ホストアプリ（`agent-gui` 等）から追加の Layer-1 書き込み禁止パスを登録する
+    pub fn add_immutable_locked_path(&mut self, path: impl AsRef<Path>, label: impl Into<String>) {
+        let raw = path.as_ref();
+        let resolved = std::fs::canonicalize(raw).unwrap_or_else(|_| {
+            if raw.is_absolute() {
+                raw.to_path_buf()
+            } else {
+                self.workspace_root.join(raw)
+            }
+        });
+        if !self
+            .immutable_denied_roots
+            .iter()
+            .any(|(existing, _)| existing == &resolved)
+        {
+            self.immutable_denied_roots.push((resolved, label.into()));
+        }
+    }
+
     fn collect_agent_core_roots(
         config_seal: &Option<(PathBuf, String)>,
         agent_home_dir: Option<&Path>,
@@ -208,16 +229,37 @@ impl PolicyEngine {
                 candidate_homes.push(home_canon);
             }
         }
-        // `-c` で別ディレクトリの設定ファイルを使った場合でも、バイナリ自身のソースツリーを保護する
+
+        // 実行バイナリ（`ollama-agent-rs` またはホスト `agent-gui`）のクレートルートを検出して保護
+        let mut exe_crate_root: Option<PathBuf> = None;
         if let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
             for anc in exe.ancestors().skip(1).take(4) {
-                if anc.join("Cargo.toml").is_file() && anc.join("src").join("guardrails").is_dir() {
+                if anc.join("Cargo.toml").is_file() && anc.join("src").is_dir() {
                     let anc_buf = anc.to_path_buf();
+                    exe_crate_root = Some(anc_buf.clone());
                     if !candidate_homes.contains(&anc_buf) {
                         candidate_homes.push(anc_buf);
                     }
                     break;
                 }
+            }
+        }
+
+        // Submodule としてビルドされた場合の `agent` クレートルート自身も保護対象に含める
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if let Ok(manifest_canon) = std::fs::canonicalize(manifest_dir) {
+            if let Some(ref host_root) = exe_crate_root {
+                if &manifest_canon != host_root && path_starts_with_ci(&manifest_canon, host_root) {
+                    if !roots.iter().any(|(p, _)| p == &manifest_canon) {
+                        roots.push((
+                            manifest_canon.clone(),
+                            "embedded agent submodule root (immutable Layer-1 lock)".to_string(),
+                        ));
+                    }
+                }
+            }
+            if !candidate_homes.contains(&manifest_canon) {
+                candidate_homes.push(manifest_canon);
             }
         }
 
