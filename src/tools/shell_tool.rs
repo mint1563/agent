@@ -1,4 +1,4 @@
-use crate::guardrails::approval::{confirm_scoped_shell_decision, ApprovalMode};
+use crate::guardrails::approval::{confirm_scoped_shell_decision, ApprovalBroker, ApprovalMode};
 use crate::guardrails::policy::{CommandDecision, PolicyEngine};
 use crate::guardrails::scoped_tier1::{
     fingerprint_shell_segment, ApprovalGrantStore, CallSiteContext,
@@ -67,6 +67,7 @@ fn build_sanitized_env() -> BTreeMap<String, String> {
 pub async fn exec_run_shell(
     policy: &PolicyEngine,
     grant_store: &ApprovalGrantStore,
+    broker: &ApprovalBroker,
     site: &CallSiteContext,
     approval_mode: ApprovalMode,
     default_timeout_secs: u64,
@@ -136,15 +137,18 @@ pub async fn exec_run_shell(
         )?;
 
         confirm_scoped_shell_decision(
+            broker,
             approval_mode,
             grant_store,
             &workspace_str,
+            &site.site_key,
             seg,
             &current_cwd.display().to_string(),
             &stdin_preview,
             &seg_decision,
             &fp,
-        )?;
+        )
+        .await?;
 
         // 起動直前の TOCTOU 再検証
         let verify_fp = fingerprint_shell_segment(
@@ -178,6 +182,7 @@ pub async fn exec_run_shell(
             .current_dir(&current_cwd)
             .env_clear()
             .envs(&sanitized_env)
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

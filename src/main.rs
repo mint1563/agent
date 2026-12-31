@@ -9,10 +9,11 @@ mod tools;
 use agent::orchestrator::{
     build_policy_engine, execute_run_or_resume, maybe_run_auto_prune, RunInvocation,
 };
+use agent::swarm::{execute_swarm, SwarmInvocation};
 use anyhow::Result;
 use clap::Parser;
 use cli::{Cli, Commands, LogCommands};
-use config::AppConfig;
+use config::{AppConfig, SwarmConfig};
 use guardrails::policy::{CommandDecision, PolicyEngine, WriteDecision};
 use guardrails::scoped_tier1::ApprovalGrantStore;
 use ollama::client::OllamaClient;
@@ -36,7 +37,12 @@ async fn main() -> Result<()> {
 
     if let Commands::Policy { check, check_write } = &cli.command {
         let policy = build_policy_engine(&cfg, &cli.config)?;
-        print_policy_inspection(&policy, check.as_deref(), check_write.as_deref())?;
+        print_policy_inspection(
+            &cfg.swarm,
+            &policy,
+            check.as_deref(),
+            check_write.as_deref(),
+        )?;
         return Ok(());
     }
 
@@ -59,22 +65,66 @@ async fn main() -> Result<()> {
             shell,
             council,
             no_council,
+            swarm,
+            once,
+            max_workers,
             apply_opts,
             no_stream,
         } => {
-            execute_run_or_resume(
+            let use_swarm =
+                resume.is_none() && (swarm || (cfg.swarm.enabled && !council && !no_council));
+
+            if use_swarm {
+                execute_swarm(
+                    &cfg,
+                    &cli.config,
+                    &client,
+                    SwarmInvocation {
+                        initial_task: task,
+                        approval_mode: shell.resolve_mode(&cfg),
+                        dry_run: !apply_opts.should_apply(&cfg),
+                        keep_alive: !once,
+                        max_workers_override: max_workers,
+                    },
+                )
+                .await?;
+            } else {
+                execute_run_or_resume(
+                    &cfg,
+                    &cli.config,
+                    &client,
+                    RunInvocation {
+                        task,
+                        resume_target: resume,
+                        approval_mode: shell.resolve_mode(&cfg),
+                        council,
+                        no_council,
+                        should_apply: apply_opts.should_apply(&cfg),
+                        auto_fix_retries: apply_opts.auto_fix_retries(&cfg),
+                        no_stream,
+                    },
+                )
+                .await?;
+            }
+            maybe_run_auto_prune(&cfg);
+        }
+        Commands::Swarm {
+            task,
+            shell,
+            dry_run,
+            once,
+            max_workers,
+        } => {
+            execute_swarm(
                 &cfg,
                 &cli.config,
                 &client,
-                RunInvocation {
-                    task,
-                    resume_target: resume,
+                SwarmInvocation {
+                    initial_task: task,
                     approval_mode: shell.resolve_mode(&cfg),
-                    council,
-                    no_council,
-                    should_apply: apply_opts.should_apply(&cfg),
-                    auto_fix_retries: apply_opts.auto_fix_retries(&cfg),
-                    no_stream,
+                    dry_run,
+                    keep_alive: !once,
+                    max_workers_override: max_workers,
                 },
             )
             .await?;
@@ -219,6 +269,7 @@ async fn handle_logs_command(
 }
 
 fn print_policy_inspection(
+    swarm_cfg: &SwarmConfig,
     policy: &PolicyEngine,
     check_cmd: Option<&str>,
     check_write: Option<&str>,
@@ -232,6 +283,13 @@ fn print_policy_inspection(
         if let Ok(gs) = ApprovalGrantStore::default_outside_workspace(policy.workspace_root()) {
             println!("Outside-WS Tier-1 Approval DB : {}", gs.db_path_display());
         }
+        println!(
+            "Swarm Runtime  : workers={}..={}, ollama_concurrency={}, max_subtasks_per_goal={}",
+            swarm_cfg.min_workers,
+            swarm_cfg.max_workers,
+            swarm_cfg.ollama_concurrency,
+            swarm_cfg.max_subtasks_per_goal
+        );
         if let (Some(p), Some(h)) = (&sum.sealed_config_path, &sum.sealed_config_sha256) {
             println!("Layer-1 Config Seal : {p} (sha256={h})");
         }

@@ -1,5 +1,6 @@
+use super::fs_tool::PathLockManager;
 use super::{calc_tool, fs_tool, shell_tool};
-use crate::guardrails::approval::ApprovalMode;
+use crate::guardrails::approval::{ApprovalBroker, ApprovalMode};
 use crate::guardrails::policy::PolicyEngine;
 use crate::guardrails::scoped_tier1::{ApprovalGrantStore, CallSiteContext};
 use crate::ollama::types::{FunctionSchema, ToolDefinition};
@@ -10,13 +11,31 @@ use serde_json::Value;
 pub struct ToolRegistry {
     policy: PolicyEngine,
     grant_store: ApprovalGrantStore,
+    broker: ApprovalBroker,
+    path_locks: PathLockManager,
     approval_mode: ApprovalMode,
     shell_timeout_secs: u64,
 }
 
 impl ToolRegistry {
+    /// 既存の単体・合議モード用（その場で `[y/N]` を確認する対話ブローカーを使用）
     pub fn with_shell_timeout(
         policy: PolicyEngine,
+        approval_mode: ApprovalMode,
+        shell_timeout_secs: u64,
+    ) -> Result<Self> {
+        Self::with_broker(
+            policy,
+            ApprovalBroker::interactive(),
+            approval_mode,
+            shell_timeout_secs,
+        )
+    }
+
+    /// 並列 Swarm モード用（他エージェントを止めない非同期承認キューブローカーとファイルロックを共有）
+    pub fn with_broker(
+        policy: PolicyEngine,
+        broker: ApprovalBroker,
         approval_mode: ApprovalMode,
         shell_timeout_secs: u64,
     ) -> Result<Self> {
@@ -24,6 +43,8 @@ impl ToolRegistry {
         Ok(Self {
             policy,
             grant_store,
+            broker,
+            path_locks: PathLockManager::new(),
             approval_mode,
             shell_timeout_secs: shell_timeout_secs.max(1),
         })
@@ -85,31 +106,45 @@ impl ToolRegistry {
         let args = normalize_arguments(raw_args)?;
         match name {
             "eval_pure" => calc_tool::exec_eval_pure(args),
-            "read_file" => fs_tool::exec_read_file(
-                &self.policy,
-                &self.grant_store,
-                site,
-                self.approval_mode,
-                args,
-            ),
-            "write_file" => fs_tool::exec_write_file(
-                &self.policy,
-                &self.grant_store,
-                site,
-                self.approval_mode,
-                args,
-            ),
-            "list_dir" => fs_tool::exec_list_dir(
-                &self.policy,
-                &self.grant_store,
-                site,
-                self.approval_mode,
-                args,
-            ),
+            "read_file" => {
+                fs_tool::exec_read_file(
+                    &self.policy,
+                    &self.grant_store,
+                    &self.broker,
+                    site,
+                    self.approval_mode,
+                    args,
+                )
+                .await
+            }
+            "write_file" => {
+                fs_tool::exec_write_file(
+                    &self.policy,
+                    &self.grant_store,
+                    &self.broker,
+                    &self.path_locks,
+                    site,
+                    self.approval_mode,
+                    args,
+                )
+                .await
+            }
+            "list_dir" => {
+                fs_tool::exec_list_dir(
+                    &self.policy,
+                    &self.grant_store,
+                    &self.broker,
+                    site,
+                    self.approval_mode,
+                    args,
+                )
+                .await
+            }
             "run_shell" => {
                 shell_tool::exec_run_shell(
                     &self.policy,
                     &self.grant_store,
+                    &self.broker,
                     site,
                     self.approval_mode,
                     self.shell_timeout_secs,

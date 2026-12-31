@@ -156,7 +156,7 @@ pub enum Commands {
     },
     /// Run the agent on a new task, or resume an existing run with `--resume`
     Run {
-        /// Task instruction (optional when `--resume` is specified)
+        /// Task instruction (optional when `--resume` or `--swarm` is specified)
         task: Option<String>,
         /// Resume an interrupted/failed run (`latest` or a specific `run-...` ID), or continue from a completed run
         #[arg(long)]
@@ -168,11 +168,36 @@ pub enum Commands {
         /// Run in single-agent tool-calling loop mode even if council.enabled = true
         #[arg(long, default_value_t = false)]
         no_council: bool,
+        /// Run in dynamic multi-role parallel swarm mode with non-blocking approvals & real-time task input
+        #[arg(long, default_value_t = false)]
+        swarm: bool,
+        /// Exit swarm mode automatically once queued subtasks complete (used with `--swarm`)
+        #[arg(long, default_value_t = false)]
+        once: bool,
+        /// Override maximum concurrent worker roles in swarm mode (1..=32)
+        #[arg(long)]
+        max_workers: Option<usize>,
         #[command(flatten)]
         apply_opts: ApplyControlArgs,
         /// Disable live token streaming and print each turn after completion
         #[arg(long, default_value_t = false)]
         no_stream: bool,
+    },
+    /// Run dynamic multi-role parallel swarm mode (auto role scaling, non-blocking approval queue, real-time task addition)
+    Swarm {
+        /// Optional initial task instruction (omit to start interactive real-time task console immediately)
+        task: Option<String>,
+        #[command(flatten)]
+        shell: ShellApprovalArgs,
+        /// Read/calculate only without writing files or running shell commands
+        #[arg(long, visible_alias = "no-apply", default_value_t = false)]
+        dry_run: bool,
+        /// Exit automatically once all queued subtasks complete instead of keeping the real-time console open
+        #[arg(long, default_value_t = false)]
+        once: bool,
+        /// Override maximum concurrent worker roles (1..=32)
+        #[arg(long)]
+        max_workers: Option<usize>,
     },
     /// Shorthand to resume an interrupted/failed run (`latest` resumable run by default)
     Resume {

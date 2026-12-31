@@ -1,5 +1,5 @@
 use crate::guardrails::approval::{
-    confirm_scoped_read_decision, confirm_scoped_write_decision, ApprovalMode,
+    confirm_scoped_read_decision, confirm_scoped_write_decision, ApprovalBroker, ApprovalMode,
 };
 use crate::guardrails::policy::PolicyEngine;
 use crate::guardrails::scoped_tier1::{
@@ -9,8 +9,40 @@ use crate::storage::diff::unified_diff;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use tokio::sync::Mutex as AsyncMutex;
 
 const MAX_READ_BYTES: usize = 64 * 1024;
+
+/// 並列ワーカー間で同一ファイルへの同時書き込み競合を防ぐパス単位の非同期ロック管理
+#[derive(Clone, Default)]
+pub struct PathLockManager {
+    locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+}
+
+impl PathLockManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lock_for(&self, resolved_path: &Path) -> Arc<AsyncMutex<()>> {
+        let key = if cfg!(windows) {
+            resolved_path
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase()
+        } else {
+            resolved_path.to_string_lossy().to_string()
+        };
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+}
 
 #[derive(Deserialize)]
 struct ReadArgs {
@@ -70,9 +102,10 @@ pub fn list_dir_schema() -> Value {
     })
 }
 
-pub fn exec_read_file(
+pub async fn exec_read_file(
     policy: &PolicyEngine,
     grant_store: &ApprovalGrantStore,
+    broker: &ApprovalBroker,
     site: &CallSiteContext,
     approval_mode: ApprovalMode,
     args: Value,
@@ -83,13 +116,16 @@ pub fn exec_read_file(
     let fp = fingerprint_fs_read(site, "read_file", &path, &param_tag)?;
 
     confirm_scoped_read_decision(
+        broker,
         approval_mode,
         grant_store,
         &policy.workspace_root_display(),
+        &site.site_key,
         "READ FILE",
         &parsed.path,
         &fp,
-    )?;
+    )
+    .await?;
 
     let verify_fp = fingerprint_fs_read(site, "read_file", &path, &param_tag)?;
     if verify_fp != fp {
@@ -120,15 +156,21 @@ pub fn exec_read_file(
     Ok(policy.mask_secrets(&out))
 }
 
-pub fn exec_write_file(
+pub async fn exec_write_file(
     policy: &PolicyEngine,
     grant_store: &ApprovalGrantStore,
+    broker: &ApprovalBroker,
+    path_locks: &PathLockManager,
     site: &CallSiteContext,
     approval_mode: ApprovalMode,
     args: Value,
 ) -> Result<String> {
     let parsed: WriteArgs = serde_json::from_value(args).context("invalid write_file arguments")?;
     let (path, decision) = policy.evaluate_write(&parsed.path, &parsed.content)?;
+
+    let file_mutex = path_locks.lock_for(&path);
+    let _file_guard = file_mutex.lock().await;
+
     let fp = fingerprint_file_write(site, &path, parsed.content.as_bytes())?;
 
     let diff_preview = if path.is_file() {
@@ -142,14 +184,17 @@ pub fn exec_write_file(
         diff_preview.lines().take(60).collect::<Vec<_>>().join("\n") + "\n";
 
     confirm_scoped_write_decision(
+        broker,
         approval_mode,
         grant_store,
         &policy.workspace_root_display(),
+        &site.site_key,
         &parsed.path,
         &preview_capped,
         &decision,
         &fp,
-    )?;
+    )
+    .await?;
 
     let verify_fp = fingerprint_file_write(site, &path, parsed.content.as_bytes())?;
     if verify_fp != fp {
@@ -172,9 +217,10 @@ pub fn exec_write_file(
     ))
 }
 
-pub fn exec_list_dir(
+pub async fn exec_list_dir(
     policy: &PolicyEngine,
     grant_store: &ApprovalGrantStore,
+    broker: &ApprovalBroker,
     site: &CallSiteContext,
     approval_mode: ApprovalMode,
     args: Value,
@@ -184,13 +230,16 @@ pub fn exec_list_dir(
     let fp = fingerprint_fs_read(site, "list_dir", &path, "entries")?;
 
     confirm_scoped_read_decision(
+        broker,
         approval_mode,
         grant_store,
         &policy.workspace_root_display(),
+        &site.site_key,
         "LIST DIR",
         &parsed.path,
         &fp,
-    )?;
+    )
+    .await?;
 
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(&path)? {

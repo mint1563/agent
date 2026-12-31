@@ -42,6 +42,8 @@ pub struct AppConfig {
     pub storage: StorageConfig,
     #[serde(default)]
     pub council: CouncilFileConfig,
+    #[serde(default)]
+    pub swarm: SwarmConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -160,6 +162,45 @@ pub struct CouncilFileConfig {
     pub executor_prompt_path: PathBuf,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct SwarmConfig {
+    /// `run` コマンド実行時にも既定で動的マルチロール並列モードを使うか
+    #[serde(default)]
+    pub enabled: bool,
+    /// 最小同時稼働ワーカー数
+    #[serde(default = "default_swarm_min_workers")]
+    pub min_workers: usize,
+    /// 最大同時稼働ワーカー数（実行中に `/scale <N>` でリアルタイム変更可能）
+    #[serde(default = "default_swarm_max_workers")]
+    pub max_workers: usize,
+    /// Ollama API への同時推論リクエスト上限（VRAM 枯渇を防ぎつつシェル実行・承認待ちは並列継続）
+    #[serde(default = "default_swarm_ollama_concurrency")]
+    pub ollama_concurrency: usize,
+    /// 分割された1サブタスクあたりの最大ツール呼び出しステップ数
+    #[serde(default = "default_swarm_worker_max_steps")]
+    pub worker_max_steps: usize,
+    /// 1つのタスク指示から自動分割するサブタスク（役割）の最大数
+    #[serde(default = "default_swarm_max_subtasks")]
+    pub max_subtasks_per_goal: usize,
+    /// タスク分割・役割設計を担当するモデル（省略時は `ollama.model`）
+    #[serde(default)]
+    pub coordinator_model: Option<String>,
+}
+
+impl Default for SwarmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_workers: default_swarm_min_workers(),
+            max_workers: default_swarm_max_workers(),
+            ollama_concurrency: default_swarm_ollama_concurrency(),
+            worker_max_steps: default_swarm_worker_max_steps(),
+            max_subtasks_per_goal: default_swarm_max_subtasks(),
+            coordinator_model: None,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -271,6 +312,21 @@ fn default_keep_backups() -> usize {
 fn default_max_backup_age_days() -> u64 {
     30
 }
+fn default_swarm_min_workers() -> usize {
+    1
+}
+fn default_swarm_max_workers() -> usize {
+    4
+}
+fn default_swarm_ollama_concurrency() -> usize {
+    2
+}
+fn default_swarm_worker_max_steps() -> usize {
+    8
+}
+fn default_swarm_max_subtasks() -> usize {
+    8
+}
 
 impl AppConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
@@ -311,6 +367,26 @@ impl AppConfig {
         ensure!(
             self.agent.shell_timeout_secs > 0,
             "agent.shell_timeout_secs must be > 0"
+        );
+        ensure!(
+            self.swarm.min_workers >= 1,
+            "swarm.min_workers must be >= 1"
+        );
+        ensure!(
+            self.swarm.max_workers >= self.swarm.min_workers,
+            "swarm.max_workers must be >= swarm.min_workers"
+        );
+        ensure!(
+            self.swarm.ollama_concurrency >= 1,
+            "swarm.ollama_concurrency must be >= 1"
+        );
+        ensure!(
+            self.swarm.worker_max_steps >= 1,
+            "swarm.worker_max_steps must be >= 1"
+        );
+        ensure!(
+            self.swarm.max_subtasks_per_goal >= 1,
+            "swarm.max_subtasks_per_goal must be >= 1"
         );
         Ok(())
     }
