@@ -14,6 +14,7 @@ use clap::Parser;
 use cli::{Cli, Commands, LogCommands};
 use config::AppConfig;
 use guardrails::policy::{CommandDecision, PolicyEngine, WriteDecision};
+use guardrails::scoped_tier1::ApprovalGrantStore;
 use ollama::client::OllamaClient;
 use std::path::Path;
 use storage::audit::AuditLogger;
@@ -130,8 +131,7 @@ async fn handle_logs_command(
 
         if prune_args.execute && !plan.candidates.is_empty() {
             let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
-            let summary =
-                retention::execute_prune(&plan, &cfg.storage, opts.vacuum, Some(&audit))?;
+            let summary = retention::execute_prune(&plan, &cfg.storage, opts.vacuum, Some(&audit))?;
             println!(
                 "\n[Prune Completed] runs_removed={}, backups_removed={}, legacy_removed={}, orphan_tasks_cleaned={}, vacuumed={}, freed={}",
                 summary.removed_runs,
@@ -193,7 +193,7 @@ async fn handle_logs_command(
                 policy.clone(),
                 approval,
                 cfg.agent.shell_timeout_secs,
-            );
+            )?;
             let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
             let outcome = store
                 .apply_by_id(&id, &policy, &registry, Some(&audit), force)
@@ -227,8 +227,11 @@ fn print_policy_inspection(
     let sum = policy.summary();
 
     if check_cmd.is_none() && check_write.is_none() {
-        println!("=== Dual-Layer Security & 3-Tier Whitelist Policy ===");
+        println!("=== Dual-Layer Security & Scoped Tier-1 Demotion Policy ===");
         println!("Workspace Root : {}", sum.workspace_root);
+        if let Ok(gs) = ApprovalGrantStore::default_outside_workspace(policy.workspace_root()) {
+            println!("Outside-WS Tier-1 Approval DB : {}", gs.db_path_display());
+        }
         if let (Some(p), Some(h)) = (&sum.sealed_config_path, &sum.sealed_config_sha256) {
             println!("Layer-1 Config Seal : {p} (sha256={h})");
         }
@@ -240,17 +243,24 @@ fn print_policy_inspection(
             println!("  - {item}");
         }
         println!(
-            "\nLayer-2 Effective Tier-1 Auto-Approved Whitelist ({} rules):",
+            "\nUnconditional Tier-1 (Pure Computation Only, {} OS commands):",
             sum.tier1_auto_commands.len()
         );
-        println!("  {}", sum.tier1_auto_commands.join(", "));
+        if sum.tier1_auto_commands.is_empty() {
+            println!("  eval_pure / `calc` block only (in-memory math & stats, zero I/O)");
+        } else {
+            println!("  {}", sum.tier1_auto_commands.join(", "));
+        }
         println!(
-            "\nLayer-2 Effective Tier-2 Manual-Approval [y/N] Whitelist ({} rules):",
+            "\nConditional Tier-1 Demotion Rule:\n  Demoted ONLY for the exact approved (call_site_id + code_tree_sha256 + input_sha256) while unchanged."
+        );
+        println!(
+            "\nLayer-2 Initial Tier-2 Manual-Approval [y/N] Whitelist ({} rules):",
             sum.tier2_prompt_commands.len()
         );
         println!("  {}", sum.tier2_prompt_commands.join(", "));
         println!(
-            "\nTier-3 Immediate Block : All non-whitelisted commands (default-deny), hard denylist, shell operators (| > < ; $ % `), and outside-workspace paths."
+            "\nTier-3 Immediate Block : All non-whitelisted commands (default-deny), hard denylist, shell operators (| > < ; $ % `), secret reads (.env/.git/.cargo/data), and outside-workspace paths."
         );
         if !sum.rejected_config_commands.is_empty() {
             println!("\n[Layer-2 Ceiling Warnings — Ignored/Demoted config.toml entries]:");
@@ -273,7 +283,7 @@ fn print_policy_inspection(
                 matched_rules,
             } => {
                 println!(
-                    "[Command Check] `{cmd}`\n  -> TIER 2: MANUAL APPROVAL [y/N] ({reason}; whitelist: {})",
+                    "[Command Check] `{cmd}`\n  -> INITIAL TIER 2: MANUAL APPROVAL [y/N] ({reason}; whitelist: {})\n     (Demotes to Tier-1 at that call site once approved if code & input remain unchanged)",
                     matched_rules.join(", ")
                 );
             }
@@ -293,7 +303,7 @@ fn print_policy_inspection(
             }
             Ok((resolved, WriteDecision::NeedsApproval(reason))) => {
                 println!(
-                    "[Write Check] `{path}` ({})\n  -> TIER 2: MANUAL APPROVAL [y/N] ({reason})",
+                    "[Write Check] `{path}` ({})\n  -> INITIAL TIER 2: MANUAL APPROVAL [y/N] ({reason})",
                     resolved.display()
                 );
             }

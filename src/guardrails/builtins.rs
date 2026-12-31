@@ -1,5 +1,8 @@
-/// 防御第2層（バイナリ内蔵・不変）: 第1段階（人手不要の自動実行）の上限マスターホワイトリスト
-pub const BUILTIN_AUTO_WHITELIST: &[&[&str]] = &[
+/// 防御第2層（バイナリ内蔵・不変）: 無条件の自動実行（純粋計算のみを Tier-1 とするため OS コマンドは空にする）
+pub const BUILTIN_AUTO_WHITELIST: &[&[&str]] = &[];
+
+/// 防御第2層（バイナリ内蔵・不変）: 初回は人の手で [y/N] 確認し、(箇所 + コード + 入力) 不変時のみ Tier-1 降格を許可する上限リスト
+pub const BUILTIN_PROMPT_WHITELIST: &[&[&str]] = &[
     &["cargo", "check"],
     &["cargo", "test"],
     &["cargo", "build"],
@@ -14,10 +17,6 @@ pub const BUILTIN_AUTO_WHITELIST: &[&[&str]] = &[
     &["git", "diff"],
     &["git", "log"],
     &["git", "branch"],
-];
-
-/// 防御第2層（バイナリ内蔵・不変）: 第2段階（人の [y/N] 承認付き実行）の上限マスターホワイトリスト
-pub const BUILTIN_PROMPT_WHITELIST: &[&[&str]] = &[
     &["cargo", "add"],
     &["cargo", "remove"],
     &["cargo", "update"],

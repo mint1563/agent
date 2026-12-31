@@ -10,7 +10,9 @@ use super::legacy_bridge::{apply_legacy_meeting, render_legacy_diffs};
 use super::sqlite_index::{DbStats, SqliteIndex};
 use super::types::{format_unix_jst, sanitize_filename};
 use crate::guardrails::policy::PolicyEngine;
+use crate::guardrails::scoped_tier1::CallSiteContext;
 use crate::ollama::types::Message;
+use crate::tools::calc_tool;
 use crate::tools::registry::ToolRegistry;
 use anyhow::{bail, Context, Result};
 use std::fs::{self, OpenOptions};
@@ -58,12 +60,15 @@ impl RunStore {
                     continue;
                 }
                 let id = item.file_name().to_string_lossy().to_string();
-                if self.index.has_run(&id)? {
+                if validate_safe_run_id(&id).is_err() || self.index.has_run(&id)? {
                     continue;
                 }
                 let meta_path = item.path().join("meta.json");
                 if let Ok(raw) = fs::read_to_string(&meta_path) {
                     if let Ok(mut meta) = serde_json::from_str::<RunMeta>(&raw) {
+                        if validate_safe_run_id(&meta.id).is_err() {
+                            continue;
+                        }
                         if meta.task_id.trim().is_empty() {
                             meta.task_id = meta.id.clone();
                         }
@@ -80,7 +85,7 @@ impl RunStore {
         }
 
         for legacy_id in self.legacy.list_ids()? {
-            if self.index.has_run(&legacy_id)? {
+            if validate_safe_run_id(&legacy_id).is_err() || self.index.has_run(&legacy_id)? {
                 continue;
             }
             if let Ok(log) = self.legacy.load(&legacy_id) {
@@ -215,7 +220,10 @@ impl RunStore {
         workspace_context: &str,
         total_rounds: usize,
     ) -> Result<CouncilCheckpoint> {
-        let latest_path = self.run_dir(&meta.id).join("checkpoints").join("latest.json");
+        let latest_path = self
+            .run_dir(&meta.id)
+            .join("checkpoints")
+            .join("latest.json");
         if latest_path.is_file() {
             if let Ok(raw) = fs::read_to_string(&latest_path) {
                 if let Ok(RunCheckpoint::Council(mut cp)) =
@@ -246,7 +254,10 @@ impl RunStore {
         max_steps: usize,
         extra_note: Option<&str>,
     ) -> Result<AgentLoopCheckpoint> {
-        let latest_path = self.run_dir(&meta.id).join("checkpoints").join("latest.json");
+        let latest_path = self
+            .run_dir(&meta.id)
+            .join("checkpoints")
+            .join("latest.json");
         if latest_path.is_file() {
             if let Ok(raw) = fs::read_to_string(&latest_path) {
                 if let Ok(RunCheckpoint::AgentLoop(mut cp)) =
@@ -458,8 +469,25 @@ impl RunStore {
                         existed_before: false,
                         status: ProposalStatus::Proposed,
                         applied: false,
-                        result: "pending (check with `logs show` and run `logs apply`)"
-                            .to_string(),
+                        result: "pending (check with `logs show` and run `logs apply`)".to_string(),
+                    });
+                }
+                ProposalKind::PureCalc => {
+                    records.push(ProposalRecord {
+                        index,
+                        kind: ProposalKind::PureCalc,
+                        target: raw.target.clone(),
+                        payload: raw.target,
+                        content_sha256,
+                        before_hash: None,
+                        after_hash: None,
+                        staged_rel_path: None,
+                        diff_rel_path: None,
+                        snapshot_rel_path: None,
+                        existed_before: false,
+                        status: ProposalStatus::Proposed,
+                        applied: false,
+                        result: "pending (unconditional Tier-1 pure calculation)".to_string(),
                     });
                 }
             }
@@ -509,6 +537,8 @@ impl RunStore {
                 continue;
             }
 
+            let site = CallSiteContext::new(format!("council::slot_{}", p.index));
+
             match p.kind {
                 ProposalKind::WriteFile => {
                     let Some(staged_rel) = p.staged_rel_path.clone() else {
@@ -519,7 +549,20 @@ impl RunStore {
                         continue;
                     };
 
-                    let staged_path = dir.join(&staged_rel);
+                    let staged_path = match resolve_confined_run_subpath(&dir, &staged_rel) {
+                        Ok(sp) => sp,
+                        Err(e) => {
+                            p.status = ProposalStatus::Failed;
+                            p.applied = false;
+                            p.result = format!("ERROR: {e}");
+                            messages.push(format!(
+                                "#{} [write_file] {} (applied=false) -> {}",
+                                p.index, p.target, p.result
+                            ));
+                            continue;
+                        }
+                    };
+
                     let body = match fs::read_to_string(&staged_path) {
                         Ok(s) => s,
                         Err(e) => {
@@ -533,6 +576,19 @@ impl RunStore {
                             continue;
                         }
                     };
+
+                    if sha256_str(&body) != p.content_sha256 {
+                        p.status = ProposalStatus::Failed;
+                        p.applied = false;
+                        p.result =
+                            "ERROR: SECURITY ALERT: staged file hash mismatch against meta.json"
+                                .to_string();
+                        messages.push(format!(
+                            "#{} [write_file] {} (applied=false) -> {}",
+                            p.index, p.target, p.result
+                        ));
+                        continue;
+                    }
 
                     let resolved = match policy.resolve_writable_path(&p.target) {
                         Ok(r) => r,
@@ -553,6 +609,40 @@ impl RunStore {
                             format!("failed to read existing target {}", resolved.display())
                         })?;
                         let curr_hash = sha256_hex(&current_bytes);
+
+                        if !force {
+                            if !p.existed_before {
+                                p.status = ProposalStatus::Failed;
+                                p.applied = false;
+                                p.result = format!(
+                                    "ERROR: `{}` was created after staging; pass `--force` to overwrite",
+                                    p.target
+                                );
+                                messages.push(format!(
+                                    "#{} [write_file] {} (applied=false) -> {}",
+                                    p.index, p.target, p.result
+                                ));
+                                continue;
+                            }
+                            if let Some(expected_before) = &p.before_hash {
+                                if &curr_hash != expected_before {
+                                    p.status = ProposalStatus::Failed;
+                                    p.applied = false;
+                                    p.result = format!(
+                                        "ERROR: `{}` changed after staging (expected={}, actual={}); review `logs diff` or pass `--force`",
+                                        p.target,
+                                        short_hash(Some(expected_before)),
+                                        short_hash(Some(&curr_hash))
+                                    );
+                                    messages.push(format!(
+                                        "#{} [write_file] {} (applied=false) -> {}",
+                                        p.index, p.target, p.result
+                                    ));
+                                    continue;
+                                }
+                            }
+                        }
+
                         p.existed_before = true;
                         p.before_hash = Some(curr_hash.clone());
 
@@ -587,10 +677,7 @@ impl RunStore {
                         p.snapshot_rel_path = Some(snap_rel);
 
                         fs::create_dir_all(dir.join("diffs"))?;
-                        let diff_rel = p
-                            .diff_rel_path
-                            .clone()
-                            .unwrap_or_else(|| format!("diffs/{:03}_{safe_name}.patch", p.index));
+                        let diff_rel = format!("diffs/{:03}_{safe_name}.patch", p.index);
                         let existing_str = String::from_utf8_lossy(&current_bytes);
                         let patch = unified_diff(&p.target, Some(&existing_str), &body);
                         fs::write(dir.join(&diff_rel), patch.as_bytes())?;
@@ -603,7 +690,8 @@ impl RunStore {
 
                     step_idx += 1;
                     let res = registry
-                        .dispatch(
+                        .dispatch_at_site(
+                            &site,
                             "write_file",
                             serde_json::json!({ "path": p.target, "content": body }),
                         )
@@ -642,7 +730,11 @@ impl RunStore {
                 ProposalKind::RunShell => {
                     step_idx += 1;
                     let res = registry
-                        .dispatch("run_shell", serde_json::json!({ "command": p.target }))
+                        .dispatch_at_site(
+                            &site,
+                            "run_shell",
+                            serde_json::json!({ "command": p.target }),
+                        )
                         .await;
 
                     match res {
@@ -667,6 +759,32 @@ impl RunStore {
 
                     messages.push(format!(
                         "#{} [run_shell] {} (applied={}) -> {}",
+                        p.index, p.target, p.applied, p.result
+                    ));
+                }
+                ProposalKind::PureCalc => {
+                    step_idx += 1;
+                    match calc_tool::exec_eval_pure_raw(&p.target) {
+                        Ok(out) => {
+                            p.payload = out.clone();
+                            p.status = ProposalStatus::Applied;
+                            p.applied = true;
+                            p.result = out;
+                            if let Some(logger) = audit {
+                                let _ = logger.record(step_idx, "eval_pure", true, &p.result);
+                            }
+                        }
+                        Err(e) => {
+                            p.status = ProposalStatus::Failed;
+                            p.applied = false;
+                            p.result = format!("ERROR: {e}");
+                            if let Some(logger) = audit {
+                                let _ = logger.record(step_idx, "eval_pure", false, &p.result);
+                            }
+                        }
+                    }
+                    messages.push(format!(
+                        "#{} [pure_calc] {} (applied={}) -> {}",
                         p.index, p.target, p.applied, p.result
                     ));
                 }
@@ -703,6 +821,7 @@ impl RunStore {
                 .map(|e| e.id)
                 .context("no run or meeting logs found yet");
         }
+        validate_safe_run_id(id_or_latest)?;
         if self.run_dir(id_or_latest).join("meta.json").is_file()
             || self.legacy.exists(id_or_latest)
         {
@@ -720,6 +839,7 @@ impl RunStore {
                 "再開可能な中断・失敗ラン (status=failed / running) が見つかりません。\n完了済みランを引き継いで追加指示を出す場合は `cargo run -- run --resume <RUN_ID> \"追加指示\"` を指定してください。"
             );
         }
+        validate_safe_run_id(id_or_latest)?;
         if self.run_dir(id_or_latest).join("meta.json").is_file() {
             return Ok(id_or_latest.to_string());
         }
@@ -732,6 +852,7 @@ impl RunStore {
     }
 
     pub fn load_meta(&self, id: &str) -> Result<RunMeta> {
+        validate_safe_run_id(id)?;
         let meta_path = self.run_dir(id).join("meta.json");
         let raw = fs::read_to_string(&meta_path)
             .with_context(|| format!("run meta.json not found: {}", meta_path.display()))?;
@@ -743,6 +864,7 @@ impl RunStore {
     }
 
     pub fn load_turns(&self, run_id: &str) -> Result<Vec<TurnRecord>> {
+        validate_safe_run_id(run_id)?;
         let turns_path = self.run_dir(run_id).join("turns.jsonl");
         if !turns_path.is_file() {
             return Ok(Vec::new());
@@ -787,10 +909,9 @@ impl RunStore {
             return Ok(());
         }
         let needs_repair = meta.proposals.is_empty()
-            || meta
-                .proposals
-                .iter()
-                .any(|p| p.status == ProposalStatus::Failed && p.result.contains("閉じられていない"));
+            || meta.proposals.iter().any(|p| {
+                p.status == ProposalStatus::Failed && p.result.contains("閉じられていない")
+            });
         if !needs_repair {
             return Ok(());
         }
@@ -819,7 +940,9 @@ impl RunStore {
         let mut meta = self.load_meta(&id)?;
         let _ = self.maybe_restage_unapplied(&mut meta, policy);
         if meta.proposals.is_empty() {
-            return Ok(format!("{id} には提案 (`file:` / `cmd`) がありません。"));
+            return Ok(format!(
+                "{id} には提案 (`file:` / `cmd` / `calc`) がありません。"
+            ));
         }
 
         let mut out = String::new();
@@ -830,15 +953,41 @@ impl RunStore {
             match p.kind {
                 ProposalKind::WriteFile => {
                     out.push_str(&format!(
-                        "## #{} [write_file] `{}` (status={}, before={}, proposed={})\n\n",
+                        "## #{} [write_file] `{}` (status={}, staged_before={}, proposed={})\n\n",
                         p.index,
                         p.target,
                         p.status,
                         short_hash(p.before_hash.as_deref()),
                         short_hash(Some(&p.content_sha256))
                     ));
-                    if let Some(diff_rel) = &p.diff_rel_path {
-                        let patch = fs::read_to_string(dir.join(diff_rel))
+                    let live_patch = if !p.applied {
+                        p.staged_rel_path
+                            .as_deref()
+                            .and_then(|rel| resolve_confined_run_subpath(&dir, rel).ok())
+                            .and_then(|sp| fs::read_to_string(sp).ok())
+                            .map(
+                                |staged_body| match policy.resolve_writable_path(&p.target) {
+                                    Ok(resolved) if resolved.is_file() => {
+                                        let curr = fs::read(&resolved).unwrap_or_default();
+                                        unified_diff(
+                                            &p.target,
+                                            Some(&String::from_utf8_lossy(&curr)),
+                                            &staged_body,
+                                        )
+                                    }
+                                    Ok(_) => unified_diff(&p.target, None, &staged_body),
+                                    Err(e) => format!("(ERROR: {e})\n"),
+                                },
+                            )
+                    } else {
+                        None
+                    };
+
+                    if let Some(patch) = live_patch {
+                        out.push_str(&patch);
+                    } else if let Some(diff_rel) = &p.diff_rel_path {
+                        let patch = resolve_confined_run_subpath(&dir, diff_rel)
+                            .and_then(|dp| Ok(fs::read_to_string(dp)?))
                             .unwrap_or_else(|_| "(diff file missing)\n".to_string());
                         out.push_str(&patch);
                         if !patch.ends_with('\n') {
@@ -852,6 +1001,12 @@ impl RunStore {
                 ProposalKind::RunShell => {
                     out.push_str(&format!(
                         "## #{} [run_shell] (status={})\n  cmd: `{}`\n\n",
+                        p.index, p.status, p.target
+                    ));
+                }
+                ProposalKind::PureCalc => {
+                    out.push_str(&format!(
+                        "## #{} [pure_calc] (Tier-1 Pure Computation, status={})\n  expr: `{}`\n\n",
                         p.index, p.status, p.target
                     ));
                 }
@@ -883,7 +1038,7 @@ impl RunStore {
             return Ok(ApplyOutcome {
                 saved_dir: dir,
                 lines: vec![format!(
-                    "{} には適用可能な `file:` / `cmd` ブロックがありません。",
+                    "{} には適用可能な `file:` / `cmd` / `calc` ブロックがありません。",
                     meta.id
                 )],
             });
@@ -963,9 +1118,9 @@ impl RunStore {
                         p.index, p.target
                     )
                 })?;
-                let snap_bytes = fs::read(dir.join(snap_rel)).with_context(|| {
-                    format!("failed to read snapshot {}", dir.join(snap_rel).display())
-                })?;
+                let snap_path = resolve_confined_run_subpath(&dir, snap_rel)?;
+                let snap_bytes = fs::read(&snap_path)
+                    .with_context(|| format!("failed to read snapshot {}", snap_path.display()))?;
                 if let Some(parent) = resolved.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -1124,5 +1279,41 @@ impl RunStore {
         }
 
         out
+    }
+}
+
+fn validate_safe_run_id(id: &str) -> Result<()> {
+    anyhow::ensure!(
+        !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "SECURITY: invalid run/meeting ID `{id}`"
+    );
+    Ok(())
+}
+
+fn resolve_confined_run_subpath(run_dir: &Path, rel: &str) -> Result<PathBuf> {
+    let p = Path::new(rel);
+    anyhow::ensure!(
+        !rel.is_empty()
+            && !p.is_absolute()
+            && !p.has_root()
+            && p.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+        "SECURITY: relative artifact path escapes run directory: `{rel}`"
+    );
+    let canon_run = fs::canonicalize(run_dir)?;
+    let joined = canon_run.join(p);
+    if joined.exists() {
+        let canon_target = fs::canonicalize(&joined)?;
+        anyhow::ensure!(
+            canon_target.starts_with(&canon_run),
+            "SECURITY: symlink escape in run artifact path: `{rel}`"
+        );
+        Ok(canon_target)
+    } else {
+        Ok(joined)
     }
 }

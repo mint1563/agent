@@ -1,6 +1,7 @@
 use super::memory::ConversationMemory;
 use super::prompt::default_system_prompt;
 use crate::config::AppConfig;
+use crate::guardrails::scoped_tier1::CallSiteContext;
 use crate::ollama::client::OllamaClient;
 use crate::ollama::types::{ChatRequest, Message};
 use crate::storage::audit::AuditLogger;
@@ -180,11 +181,16 @@ impl AgentRunner {
                 return Ok(msg.content);
             }
 
-            for call in tool_calls {
+            for (call_idx, call) in tool_calls.into_iter().enumerate() {
                 let name = &call.function.name;
                 let sig = format!("{name}:{}", call.function.arguments);
-                debug!(step, tool = %name, "executing tool");
-                println!("\n[Step {step} | Tool Call] {name}({})", call.function.arguments);
+                let site =
+                    CallSiteContext::new(format!("agent_loop::step_{step}::call_{call_idx}"));
+                debug!(step, call_idx, tool = %name, "executing tool");
+                println!(
+                    "\n[Step {step} | Tool Call] {name}({})",
+                    call.function.arguments
+                );
 
                 let (tool_output, ok) = if last_tool_signature.as_deref() == Some(sig.as_str()) {
                     warn!(tool = %name, "duplicate consecutive tool call suppressed");
@@ -196,7 +202,7 @@ impl AgentRunner {
                     last_tool_signature = Some(sig);
                     match self
                         .registry
-                        .dispatch(name, call.function.arguments.clone())
+                        .dispatch_at_site(&site, name, call.function.arguments.clone())
                         .await
                     {
                         Ok(out) => (out, true),
@@ -220,7 +226,8 @@ impl AgentRunner {
 
                 // 長大なツール出力は artifacts/ へ退避し、メモリには要約＋参照パスだけを残す
                 let memory_tool_content = if tool_output.len() > ARTIFACT_OFFLOAD_THRESHOLD_BYTES {
-                    let artifact_ref = store.save_artifact(meta, meta.turn_count + 1, name, &tool_output)?;
+                    let artifact_ref =
+                        store.save_artifact(meta, meta.turn_count + 1, name, &tool_output)?;
                     summarize_for_memory(&tool_output, &artifact_ref)
                 } else {
                     tool_output.clone()

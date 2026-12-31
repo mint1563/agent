@@ -83,7 +83,7 @@ pub async fn execute_run_or_resume(
         policy.clone(),
         inv.approval_mode,
         cfg.agent.shell_timeout_secs,
-    );
+    )?;
     let audit = AuditLogger::new(&cfg.storage.audit_log_path)?;
     let store = RunStore::new(&cfg.storage.db_path)?;
 
@@ -346,7 +346,8 @@ impl ExecutionContext<'_> {
         };
 
         let raw_proposals = run_store::extract_raw_proposals(&final_summary);
-        self.store.stage_proposals(meta, &self.policy, raw_proposals)?;
+        self.store
+            .stage_proposals(meta, &self.policy, raw_proposals)?;
 
         if apply && !meta.proposals.is_empty() {
             println!("\n------------------------------------------------------------");
@@ -354,13 +355,7 @@ impl ExecutionContext<'_> {
             println!("------------------------------------------------------------");
             let lines = self
                 .store
-                .apply_run_proposals(
-                    meta,
-                    &self.policy,
-                    &self.registry,
-                    Some(&self.audit),
-                    false,
-                )
+                .apply_run_proposals(meta, &self.policy, &self.registry, Some(&self.audit), false)
                 .await?;
             for line in lines {
                 println!("- {line}");
@@ -404,12 +399,7 @@ impl ExecutionContext<'_> {
             None
         };
 
-
-        let runner = AgentRunner::new(
-            self.cfg.clone(),
-            self.client.clone(),
-            self.registry.clone(),
-        );
+        let runner = AgentRunner::new(self.cfg.clone(), self.client.clone(), self.registry.clone());
 
         match runner
             .run(

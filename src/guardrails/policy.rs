@@ -11,7 +11,7 @@ use crate::storage::hash::{sha256_hex, short_hash};
 use anyhow::{bail, ensure, Context, Result};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
-use tracing::warn;
+use tracing::{debug, warn};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteDecision {
@@ -21,7 +21,9 @@ pub enum WriteDecision {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandDecision {
-    AutoApproved { matched_rules: Vec<String> },
+    AutoApproved {
+        matched_rules: Vec<String>,
+    },
     NeedsApproval {
         reason: String,
         matched_rules: Vec<String>,
@@ -78,7 +80,10 @@ impl PolicyEngine {
                 format!("failed to canonicalize config file: {}", cfg_path.display())
             })?;
             let bytes = std::fs::read(&canon_cfg).with_context(|| {
-                format!("failed to read config file for sealing: {}", canon_cfg.display())
+                format!(
+                    "failed to read config file for sealing: {}",
+                    canon_cfg.display()
+                )
             })?;
             Some((canon_cfg, sha256_hex(&bytes)))
         } else {
@@ -106,10 +111,9 @@ impl PolicyEngine {
             if matches_builtin_ceiling(&toks, BUILTIN_AUTO_WHITELIST) {
                 push_unique_rule(&mut effective_auto_whitelist, trimmed, toks);
             } else if matches_builtin_ceiling(&toks, BUILTIN_PROMPT_WHITELIST) {
-                warn!(
-                    "guardrails.allowed_commands entry `{trimmed}` exceeds compiled Tier-1 ceiling; demoted to Tier-2 [y/N] approval"
+                debug!(
+                    "guardrails.allowed_commands entry `{trimmed}` placed in initial Tier-2 (demotes to Tier-1 after human approval when site/code/input unchanged)"
                 );
-                rejected_config_commands.push(format!("{trimmed} (demoted Tier-1 -> Tier-2)"));
                 push_unique_rule(&mut effective_prompt_whitelist, trimmed, toks);
             } else {
                 warn!(
@@ -150,26 +154,7 @@ impl PolicyEngine {
             }
         }
 
-        let mut immutable_denied_roots: Vec<(PathBuf, String)> = Vec::new();
-        if let Some((sealed_cfg, _)) = &config_seal {
-            immutable_denied_roots.push((
-                sealed_cfg.clone(),
-                "active config.toml (immutable Layer-1 lock)".to_string(),
-            ));
-        }
-        if let Some(home_raw) = agent_home_dir {
-            if let Ok(home_canon) = std::fs::canonicalize(home_raw) {
-                for item in IMMUTABLE_AGENT_CORE_ITEMS {
-                    let locked_path = home_canon.join(item);
-                    if !immutable_denied_roots.iter().any(|(p, _)| p == &locked_path) {
-                        immutable_denied_roots.push((
-                            locked_path,
-                            format!("agent core `{item}` (immutable Layer-1 lock)"),
-                        ));
-                    }
-                }
-            }
-        }
+        let immutable_denied_roots = Self::collect_agent_core_roots(&config_seal, agent_home_dir);
 
         let denied_write_roots = cfg
             .denied_paths
@@ -203,6 +188,51 @@ impl PolicyEngine {
             protected_write_roots,
             mask_env_patterns: cfg.mask_env_patterns.clone(),
         })
+    }
+
+    fn collect_agent_core_roots(
+        config_seal: &Option<(PathBuf, String)>,
+        agent_home_dir: Option<&Path>,
+    ) -> Vec<(PathBuf, String)> {
+        let mut roots: Vec<(PathBuf, String)> = Vec::new();
+        if let Some((sealed_cfg, _)) = config_seal {
+            roots.push((
+                sealed_cfg.clone(),
+                "active config.toml (immutable Layer-1 lock)".to_string(),
+            ));
+        }
+
+        let mut candidate_homes: Vec<PathBuf> = Vec::new();
+        if let Some(home_raw) = agent_home_dir {
+            if let Ok(home_canon) = std::fs::canonicalize(home_raw) {
+                candidate_homes.push(home_canon);
+            }
+        }
+        // `-c` で別ディレクトリの設定ファイルを使った場合でも、バイナリ自身のソースツリーを保護する
+        if let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
+            for anc in exe.ancestors().skip(1).take(4) {
+                if anc.join("Cargo.toml").is_file() && anc.join("src").join("guardrails").is_dir() {
+                    let anc_buf = anc.to_path_buf();
+                    if !candidate_homes.contains(&anc_buf) {
+                        candidate_homes.push(anc_buf);
+                    }
+                    break;
+                }
+            }
+        }
+
+        for home_canon in candidate_homes {
+            for item in IMMUTABLE_AGENT_CORE_ITEMS {
+                let locked_path = home_canon.join(item);
+                if !roots.iter().any(|(p, _)| p == &locked_path) {
+                    roots.push((
+                        locked_path,
+                        format!("agent core `{item}` (immutable Layer-1 lock)"),
+                    ));
+                }
+            }
+        }
+        roots
     }
 
     pub fn verify_config_seal(&self) -> Result<()> {
@@ -255,12 +285,45 @@ impl PolicyEngine {
     }
 
     pub fn resolve_existing_path(&self, rel_or_abs: &str) -> Result<PathBuf> {
+        self.resolve_existing_path_from(&self.workspace_root, rel_or_abs)
+    }
+
+    pub fn resolve_existing_path_from(&self, base: &Path, rel_or_abs: &str) -> Result<PathBuf> {
         self.verify_config_seal()?;
-        let candidate = self.workspace_root.join(rel_or_abs);
+        let candidate = base.join(rel_or_abs);
         let canonical = std::fs::canonicalize(&candidate)
             .with_context(|| format!("path not found or inaccessible: {rel_or_abs}"))?;
         self.ensure_inside_workspace(&canonical)?;
+        self.ensure_not_secret_or_denied_read(&canonical, rel_or_abs)?;
         Ok(canonical)
+    }
+
+    fn ensure_not_secret_or_denied_read(&self, canonical: &Path, raw_label: &str) -> Result<()> {
+        if let Ok(rel_inside) = canonical.strip_prefix(&self.workspace_root) {
+            for comp in rel_inside.components() {
+                if let Component::Normal(os) = comp {
+                    let low = os.to_string_lossy().to_ascii_lowercase();
+                    if matches!(low.as_str(), ".git" | ".cargo")
+                        || low == ".env"
+                        || low.starts_with(".env.")
+                        || low.ends_with(".local.toml")
+                    {
+                        bail!(
+                            "[TIER-3 BLOCKED] reading secret/internal path `{low}` is prohibited: {raw_label}"
+                        );
+                    }
+                }
+            }
+        }
+        for denied in &self.denied_write_roots {
+            if canonical == denied || path_starts_with_ci(canonical, denied) {
+                bail!(
+                    "[TIER-3 BLOCKED] read blocked by guardrails.denied_paths (`{}`): {raw_label}",
+                    strip_win_verbatim(denied)
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn resolve_writable_path(&self, rel_or_abs: &str) -> Result<PathBuf> {
@@ -332,65 +395,54 @@ impl PolicyEngine {
         content: &str,
     ) -> Result<(PathBuf, WriteDecision)> {
         let resolved = self.resolve_writable_path(rel_or_abs)?;
-
-        for (prot_root, label) in &self.protected_write_roots {
-            if resolved == *prot_root || path_starts_with_ci(&resolved, prot_root) {
-                return Ok((
-                    resolved,
-                    WriteDecision::NeedsApproval(format!("target matches {label}")),
-                ));
-            }
-        }
-
         let fname_low = resolved
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
 
+        let mut notes = vec![
+            "initial Tier-2 human review required (demotes to Tier-1 at this site while code/input unchanged)"
+                .to_string(),
+        ];
+
+        for (prot_root, label) in &self.protected_write_roots {
+            if resolved == *prot_root || path_starts_with_ci(&resolved, prot_root) {
+                notes.push(format!("matches {label}"));
+            }
+        }
+
         if fname_low == "build.rs" {
-            return Ok((
-                resolved,
-                WriteDecision::NeedsApproval(
-                    "Cargo build script (`build.rs`) executes host code during compilation"
-                        .to_string(),
-                ),
-            ));
+            notes.push("WARNING: Cargo `build.rs` executes host code at compile time".to_string());
         }
 
         if fname_low == "cargo.toml" {
-            let low_body = content.to_ascii_lowercase();
-            if low_body.contains("proc-macro")
-                || low_body.lines().any(|l| {
-                    let t = l.trim();
-                    t.starts_with("build ") || t.starts_with("build=")
-                })
-            {
-                return Ok((
-                    resolved,
-                    WriteDecision::NeedsApproval(
-                        "subproject Cargo.toml defines custom `build` script or `proc-macro`"
-                            .to_string(),
-                    ),
-                ));
+            let compact: String = content
+                .to_ascii_lowercase()
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '"')
+                .collect();
+            if compact.contains("proc-macro=true") || compact.contains("build=") {
+                notes.push(
+                    "WARNING: Cargo.toml defines custom `build` script or `proc-macro`".to_string(),
+                );
             }
         }
 
         if fname_low.ends_with(".rs")
-            && (content.contains("process::Command")
+            && (content.contains("Command")
+                || content.contains("std::fs")
+                || content.contains("std::net")
+                || content.contains("unsafe")
                 || content.contains("\"../")
                 || content.contains("\"..\\"))
         {
-            return Ok((
-                resolved,
-                WriteDecision::NeedsApproval(
-                    "Rust source contains child-process execution (`process::Command`) or parent path literal (`../`)"
-                        .to_string(),
-                ),
-            ));
+            notes.push(
+                "WARNING: Rust source references process/fs/net/unsafe or parent path".to_string(),
+            );
         }
 
-        Ok((resolved, WriteDecision::AutoApproved))
+        Ok((resolved, WriteDecision::NeedsApproval(notes.join("; "))))
     }
 
     fn resolve_candidate_inside_workspace(&self, base: &Path, rel_or_abs: &str) -> Result<PathBuf> {
@@ -443,7 +495,10 @@ impl PolicyEngine {
         let normalized = cmd.trim().to_ascii_lowercase();
         for &builtin_pat in BUILTIN_HARD_DENY_PATTERNS {
             if matches_deny_pattern(&normalized, builtin_pat) {
-                bail!("matched compiled-in hard denylist (`{}`)", builtin_pat.trim());
+                bail!(
+                    "matched compiled-in hard denylist (`{}`)",
+                    builtin_pat.trim()
+                );
             }
         }
         for pattern in &self.denied_commands {
@@ -475,7 +530,6 @@ impl PolicyEngine {
 
         let mut virtual_cwd = self.workspace_root.clone();
         let mut matched_rules = Vec::new();
-        let mut requires_manual_prompt = false;
         let mut prompt_reasons = Vec::new();
 
         for seg in segments {
@@ -484,6 +538,13 @@ impl PolicyEngine {
             };
             if tokens.is_empty() {
                 return CommandDecision::Denied("empty command segment".to_string());
+            }
+
+            if tokens[0].contains('/') || tokens[0].contains('\\') || tokens[0].contains(':') {
+                return CommandDecision::Denied(format!(
+                    "path-qualified executable `{}` is prohibited by whitelist policy",
+                    tokens[0]
+                ));
             }
 
             let prog_norm = normalize_prog_name(&tokens[0]);
@@ -534,11 +595,11 @@ impl PolicyEngine {
             if let Some(rule_label) =
                 match_rule_list(&prog_norm, &tokens, &self.effective_auto_whitelist)
             {
-                matched_rules.push(rule_label);
+                matched_rules.push(rule_label.clone());
+                prompt_reasons.push(format!("initial Tier-2 verification for `{rule_label}`"));
             } else if let Some(rule_label) =
                 match_rule_list(&prog_norm, &tokens, &self.effective_prompt_whitelist)
             {
-                requires_manual_prompt = true;
                 prompt_reasons.push(format!("Tier-2 manual-confirm rule `{rule_label}`"));
                 matched_rules.push(rule_label);
             } else {
@@ -548,13 +609,13 @@ impl PolicyEngine {
             }
         }
 
-        if requires_manual_prompt {
-            CommandDecision::NeedsApproval {
-                reason: prompt_reasons.join("; "),
-                matched_rules,
-            }
-        } else {
-            CommandDecision::AutoApproved { matched_rules }
+        CommandDecision::NeedsApproval {
+            reason: if prompt_reasons.is_empty() {
+                "non-pure shell command requires human verification".to_string()
+            } else {
+                prompt_reasons.join("; ")
+            },
+            matched_rules,
         }
     }
 
@@ -565,28 +626,78 @@ impl PolicyEngine {
         virtual_cwd: &Path,
     ) -> std::result::Result<(), String> {
         for arg in args {
+            let flag_head = arg.split_once('=').map(|(f, _)| f).unwrap_or(arg.as_str());
+            if flag_head.starts_with('-') && flag_head.contains('\\') {
+                return Err(format!(
+                    "backslash inside flag name `{flag_head}` is prohibited"
+                ));
+            }
+
             let low = arg.to_ascii_lowercase();
 
-            if prog_norm == "cargo" && (low == "--config" || low.starts_with("--config=")) {
-                return Err(
-                    "cargo `--config` override is prohibited by whitelist policy".to_string(),
-                );
+            if prog_norm == "cargo"
+                && (low == "--config"
+                    || low.starts_with("--config=")
+                    || low == "-z"
+                    || low.starts_with("-z")
+                    || low == "-c"
+                    || low.starts_with("-c"))
+            {
+                return Err(format!(
+                    "cargo flag `{arg}` is prohibited by whitelist policy"
+                ));
             }
+
             if prog_norm == "git"
                 && (low == "-c"
+                    || low.starts_with("-c")
                     || low == "--ext-diff"
+                    || low == "--output"
+                    || low.starts_with("--output=")
+                    || low == "--file"
+                    || low.starts_with("--file=")
                     || low.starts_with("--config-env")
                     || low.starts_with("--exec-path")
                     || low.starts_with("--upload-pack")
-                    || low.starts_with("--receive-pack"))
+                    || low.starts_with("--receive-pack")
+                    || low.starts_with("--work-tree")
+                    || low.starts_with("--git-dir")
+                    || low == "-f"
+                    || low.starts_with("-f"))
             {
-                return Err(format!("git flag `{arg}` is prohibited by whitelist policy"));
+                return Err(format!(
+                    "git flag `{arg}` is prohibited by whitelist policy"
+                ));
+            }
+
+            if prog_norm == "rustc"
+                && (low.starts_with("-o") || low.starts_with("-l") || low.starts_with("--out-dir"))
+            {
+                let attached = if let Some((_, v)) = arg.split_once('=') {
+                    v
+                } else if arg.len() > 2 && (low.starts_with("-o") || low.starts_with("-l")) {
+                    &arg[2..]
+                } else {
+                    continue;
+                };
+                self.check_arg_confined(attached, virtual_cwd)?;
+                continue;
             }
 
             let candidate_val = if arg.starts_with('-') {
                 match arg.split_once('=') {
                     Some((_, val)) => val,
-                    None => continue,
+                    None => {
+                        if arg.contains('/')
+                            || arg.contains('\\')
+                            || arg.contains("..")
+                            || arg.contains(':')
+                        {
+                            &arg[2.min(arg.len())..]
+                        } else {
+                            continue;
+                        }
+                    }
                 }
             } else {
                 arg.as_str()
@@ -605,6 +716,9 @@ impl PolicyEngine {
         let v = raw_val.trim();
         if v.is_empty() {
             return Ok(());
+        }
+        if v.contains('*') || v.contains('?') {
+            return Err(format!("wildcard glob argument `{v}` is prohibited"));
         }
         if v == "~" || v.starts_with("~/") || v.starts_with("~\\") {
             return Err(format!(
@@ -626,30 +740,29 @@ impl PolicyEngine {
         let starts_slash = v.starts_with('/') || v.starts_with('\\');
 
         if starts_slash && !has_win_drive {
-            let rest = &v[1..];
-            if v.len() > 3 || rest.contains('/') || rest.contains('\\') || rest.contains('.') {
-                if self
+            let is_win_short_switch = cfg!(windows)
+                && v.starts_with('/')
+                && v.len() == 2
+                && bytes[1].is_ascii_alphabetic();
+            if !is_win_short_switch
+                && self
                     .resolve_candidate_inside_workspace(virtual_cwd, v)
                     .is_err()
-                {
-                    return Err(format!(
-                        "rooted path `{v}` resolves outside workspace ({})",
-                        self.workspace_root_display()
-                    ));
-                }
+            {
+                return Err(format!(
+                    "rooted path `{v}` resolves outside workspace ({})",
+                    self.workspace_root_display()
+                ));
             }
             return Ok(());
         }
 
         let looks_like_path =
             has_win_drive || v.contains("..") || v.contains('/') || v.contains('\\');
-        if !looks_like_path {
-            return Ok(());
-        }
-
-        if self
-            .resolve_candidate_inside_workspace(virtual_cwd, v)
-            .is_err()
+        if looks_like_path
+            && self
+                .resolve_candidate_inside_workspace(virtual_cwd, v)
+                .is_err()
         {
             return Err(format!(
                 "argument path `{v}` resolves outside workspace ({})",
@@ -661,21 +774,33 @@ impl PolicyEngine {
     }
 
     pub fn mask_secrets(&self, text: &str) -> String {
-        let mut out = text.to_string();
-        for pat in &self.mask_env_patterns {
-            if pat.is_empty() {
-                continue;
-            }
-            for line in text.lines() {
-                if line.contains(pat) {
-                    if let Some((k, _)) = line.split_once('=') {
-                        let masked = format!("{k}=***REDACTED***");
-                        out = out.replace(line, &masked);
-                    }
+        let mut out_lines = Vec::new();
+        for line in text.lines() {
+            let masked_url = redact_url_credentials(line);
+            let line_up = masked_url.to_ascii_uppercase();
+            let matched = self
+                .mask_env_patterns
+                .iter()
+                .filter(|p| !p.is_empty())
+                .any(|p| line_up.contains(&p.to_ascii_uppercase()));
+
+            if matched {
+                if let Some((k, _)) = masked_url.split_once('=') {
+                    out_lines.push(format!("{k}=***REDACTED***"));
+                    continue;
+                }
+                if let Some((k, _)) = masked_url.split_once(':') {
+                    out_lines.push(format!("{k}: \"***REDACTED***\""));
+                    continue;
                 }
             }
+            out_lines.push(masked_url);
         }
-        out
+        let mut joined = out_lines.join("\n");
+        if text.ends_with('\n') {
+            joined.push('\n');
+        }
+        joined
     }
 
     pub fn workspace_root(&self) -> &Path {
@@ -687,8 +812,28 @@ impl PolicyEngine {
     }
 }
 
+fn redact_url_credentials(line: &str) -> String {
+    let Some(scheme_pos) = line.find("://") else {
+        return line.to_string();
+    };
+    let after_scheme = &line[(scheme_pos + 3)..];
+    let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some(at_pos) = authority.find('@') else {
+        return line.to_string();
+    };
+    let mut out = String::with_capacity(line.len());
+    out.push_str(&line[..(scheme_pos + 3)]);
+    out.push_str("***REDACTED***@");
+    out.push_str(&after_scheme[(at_pos + 1)..]);
+    out
+}
+
 fn push_unique_rule(list: &mut Vec<(String, Vec<String>)>, label: &str, toks: Vec<String>) {
-    if !list.iter().any(|(_, existing)| tokens_eq_ci(existing, &toks)) {
+    if !list
+        .iter()
+        .any(|(_, existing)| tokens_eq_ci(existing, &toks))
+    {
         list.push((label.to_string(), toks));
     }
 }
@@ -743,8 +888,12 @@ fn path_starts_with_ci(path: &Path, base: &Path) -> bool {
         return true;
     }
     if cfg!(windows) {
-        let p_str = strip_win_verbatim(path).replace('/', "\\").to_ascii_lowercase();
-        let mut b_str = strip_win_verbatim(base).replace('/', "\\").to_ascii_lowercase();
+        let p_str = strip_win_verbatim(path)
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        let mut b_str = strip_win_verbatim(base)
+            .replace('/', "\\")
+            .to_ascii_lowercase();
         if p_str == b_str {
             return true;
         }

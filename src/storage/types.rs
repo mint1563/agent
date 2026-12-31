@@ -89,6 +89,7 @@ define_str_enum! {
     pub enum ProposalKind {
         WriteFile => "write_file",
         RunShell => "run_shell",
+        PureCalc => "pure_calc",
     }
     fallback => WriteFile
 }

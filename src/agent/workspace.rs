@@ -67,7 +67,19 @@ fn collect_workspace_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<
                 || name.starts_with("apply_fence"))
                 && (name.ends_with(".sh") || name.ends_with(".ps1")));
 
-        if matches!(name.as_str(), ".git" | "target" | "data" | "old_update") || is_temp_helper {
+        // src/agent/workspace.rs の collect_workspace_files 内 `if matches!(...)` の直前・条件を以下に更新
+        let name_low = name.to_ascii_lowercase();
+        let is_secret_or_internal = name_low == ".env"
+            || name_low.starts_with(".env.")
+            || name_low.ends_with(".local.toml")
+            || name_low == ".cargo";
+
+        if matches!(
+            name.as_str(),
+            ".git" | "target" | "data" | "old_update" | "patch"
+        ) || is_temp_helper
+            || is_secret_or_internal
+        {
             continue;
         }
         if path.is_dir() {

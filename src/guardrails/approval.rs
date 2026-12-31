@@ -1,16 +1,13 @@
 use super::policy::{CommandDecision, WriteDecision};
+use super::scoped_tier1::{format_fp_brief, ApprovalGrantStore, ScopedFingerprint};
 use anyhow::{bail, Result};
 use std::io::{self, BufRead, Write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalMode {
-    /// 既定: 第1段階を自動承認し、第2段階のみ [y/N] で確認、第3段階は即ブロック
     AutoSafe,
-    /// 完全無人モード: 第1段階のみ自動承認し、第2・第3段階は確認を出さず自動拒否
     AutoSafeNonInteractive,
-    /// 厳格確認モード: 第1・第2段階ともに毎回 [y/N] で確認し、第3段階は即ブロック
     PromptAll,
-    /// シェル禁止モード: シェル実行はすべて拒否（ファイル操作は AutoSafe と同様）
     DenyShell,
 }
 
@@ -26,87 +23,131 @@ fn prompt_yes_no(prompt_label: &str) -> Result<bool> {
     ))
 }
 
-pub fn confirm_shell_decision(
+pub fn confirm_scoped_shell_decision(
     mode: ApprovalMode,
-    command: &str,
+    store: &ApprovalGrantStore,
+    workspace_root: &str,
+    command_display: &str,
     cwd: &str,
+    stdin_preview: &str,
     decision: &CommandDecision,
+    fp: &ScopedFingerprint,
 ) -> Result<()> {
     match decision {
         CommandDecision::Denied(reason) => {
-            bail!("[TIER-3 BLOCKED] {reason}: `{command}`");
+            bail!("[TIER-3 BLOCKED] {reason}: `{command_display}`");
         }
-        CommandDecision::AutoApproved { matched_rules } => match mode {
-            ApprovalMode::AutoSafe | ApprovalMode::AutoSafeNonInteractive => {
+        CommandDecision::AutoApproved { matched_rules }
+        | CommandDecision::NeedsApproval { matched_rules, .. } => {
+            if mode == ApprovalMode::DenyShell {
+                bail!("[TIER-3 BLOCKED] shell execution disabled (mode=deny): `{command_display}`");
+            }
+
+            if mode != ApprovalMode::PromptAll && store.is_approved(fp, workspace_root)? {
                 println!(
-                    "[TIER-1 AUTO-APPROVED] cmd: {command} (whitelist: {})",
-                    matched_rules.join(", ")
+                    "[TIER-1 DEMOTED AUTO-APPROVED: SHELL] unchanged site/code/input ({}) -> `{command_display}`",
+                    format_fp_brief(fp)
                 );
-                Ok(())
+                return Ok(());
             }
-            ApprovalMode::DenyShell => {
-                bail!("[TIER-3 BLOCKED] shell execution disabled (mode=deny): `{command}`");
-            }
-            ApprovalMode::PromptAll => {
-                eprintln!("[TIER-1 -> PROMPT_ALL] cwd={cwd}");
-                eprintln!("  whitelist: {}", matched_rules.join(", "));
-                eprintln!("  cmd: {command}");
-                if prompt_yes_no("Execute?")? {
-                    Ok(())
-                } else {
-                    bail!("shell execution rejected by user");
-                }
-            }
-        },
-        CommandDecision::NeedsApproval {
-            reason,
-            matched_rules,
-        } => match mode {
-            ApprovalMode::DenyShell => {
-                bail!("[TIER-3 BLOCKED] shell execution disabled ({reason}): `{command}`");
-            }
-            ApprovalMode::AutoSafeNonInteractive => {
+
+            if mode == ApprovalMode::AutoSafeNonInteractive {
                 bail!(
-                    "[TIER-2 SKIPPED (non-interactive)] manual approval required ({reason}): `{command}`"
+                    "[TIER-2 SKIPPED (non-interactive)] human review required ({}): `{command_display}`",
+                    format_fp_brief(fp)
                 );
             }
-            ApprovalMode::AutoSafe | ApprovalMode::PromptAll => {
-                eprintln!("[TIER-2 APPROVAL REQUIRED] {reason}");
-                eprintln!("  whitelist: {}", matched_rules.join(", "));
-                eprintln!("  cwd: {cwd}");
-                eprintln!("  cmd: {command}");
-                if prompt_yes_no("Execute?")? {
-                    Ok(())
-                } else {
-                    bail!("shell execution rejected by user");
-                }
+
+            eprintln!("\n[TIER-2 HUMAN VERIFICATION REQUIRED: SHELL]");
+            eprintln!("  whitelist : {}", matched_rules.join(", "));
+            eprintln!("  scope     : {}", format_fp_brief(fp));
+            eprintln!("  cwd       : {cwd}");
+            eprintln!("  cmd       : {command_display}");
+            if !stdin_preview.is_empty() {
+                eprintln!("  stdin     : {stdin_preview}");
             }
-        },
+            if prompt_yes_no("Approve and demote ONLY this (site + code + input) to Tier-1?")? {
+                store.record_approval(fp, workspace_root, command_display)?;
+                Ok(())
+            } else {
+                bail!("shell execution rejected by user");
+            }
+        }
     }
 }
 
-pub fn confirm_write_decision(
+pub fn confirm_scoped_write_decision(
     mode: ApprovalMode,
+    store: &ApprovalGrantStore,
+    workspace_root: &str,
     display_path: &str,
+    diff_preview: &str,
     decision: &WriteDecision,
+    fp: &ScopedFingerprint,
 ) -> Result<()> {
-    match decision {
-        WriteDecision::AutoApproved => Ok(()),
-        WriteDecision::NeedsApproval(reason) => match mode {
-            ApprovalMode::AutoSafeNonInteractive => {
-                bail!(
-                    "[TIER-2 SKIPPED (non-interactive)] manual approval required for `{display_path}` ({reason})"
-                );
-            }
-            ApprovalMode::AutoSafe | ApprovalMode::PromptAll | ApprovalMode::DenyShell => {
-                eprintln!("[TIER-2 APPROVAL REQUIRED: FILE WRITE] {reason}");
-                eprintln!("  target: {display_path}");
-                if prompt_yes_no("Allow writing this file?")? {
-                    Ok(())
-                } else {
-                    bail!("write to `{display_path}` rejected by user");
-                }
-            }
-        },
+    let reason = match decision {
+        WriteDecision::AutoApproved => "file write",
+        WriteDecision::NeedsApproval(r) => r.as_str(),
+    };
+
+    if mode != ApprovalMode::PromptAll && store.is_approved(fp, workspace_root)? {
+        println!(
+            "[TIER-1 DEMOTED AUTO-APPROVED: WRITE] unchanged site/code/input ({}) -> `{display_path}`",
+            format_fp_brief(fp)
+        );
+        return Ok(());
+    }
+
+    if mode == ApprovalMode::AutoSafeNonInteractive {
+        bail!(
+            "[TIER-2 SKIPPED (non-interactive)] human review required for `{display_path}` ({})",
+            format_fp_brief(fp)
+        );
+    }
+
+    eprintln!("\n[TIER-2 HUMAN VERIFICATION REQUIRED: FILE WRITE]");
+    eprintln!("  reason : {reason}");
+    eprintln!("  scope  : {}", format_fp_brief(fp));
+    eprintln!("  target : {display_path}");
+    eprintln!("--- diff preview ---\n{diff_preview}--------------------");
+    if prompt_yes_no("Approve writing this file and demote ONLY this state to Tier-1?")? {
+        store.record_approval(fp, workspace_root, &format!("write:{display_path}"))?;
+        Ok(())
+    } else {
+        bail!("write to `{display_path}` rejected by user");
+    }
+}
+
+pub fn confirm_scoped_read_decision(
+    mode: ApprovalMode,
+    store: &ApprovalGrantStore,
+    workspace_root: &str,
+    op_label: &str,
+    display_path: &str,
+    fp: &ScopedFingerprint,
+) -> Result<()> {
+    if mode != ApprovalMode::PromptAll && store.is_approved(fp, workspace_root)? {
+        println!(
+            "[TIER-1 DEMOTED AUTO-APPROVED: {op_label}] unchanged site/input ({}) -> `{display_path}`",
+            format_fp_brief(fp)
+        );
+        return Ok(());
+    }
+
+    if mode == ApprovalMode::AutoSafeNonInteractive {
+        bail!(
+            "[TIER-2 SKIPPED (non-interactive)] human review required for `{display_path}` ({})",
+            format_fp_brief(fp)
+        );
+    }
+
+    eprintln!("\n[TIER-2 HUMAN VERIFICATION REQUIRED: {op_label}]");
+    eprintln!("  scope  : {}", format_fp_brief(fp));
+    eprintln!("  target : {display_path}");
+    if prompt_yes_no("Approve reading this target and demote while unchanged to Tier-1?")? {
+        store.record_approval(fp, workspace_root, &format!("{op_label}:{display_path}"))?;
+        Ok(())
+    } else {
+        bail!("{op_label} `{display_path}` rejected by user");
     }
 }

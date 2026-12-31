@@ -5,6 +5,8 @@ use super::proposal_parser::extract_raw_proposals;
 use super::sqlite_index::SqliteIndex;
 use super::types::{ApplyOutcome, ProposalKind};
 use crate::guardrails::policy::PolicyEngine;
+use crate::guardrails::scoped_tier1::CallSiteContext;
+use crate::tools::calc_tool;
 use crate::tools::registry::ToolRegistry;
 use anyhow::{bail, Result};
 use std::fs;
@@ -18,7 +20,9 @@ pub fn render_legacy_diffs(
     let log = legacy.load(id)?;
     let raws = extract_raw_proposals(&log.final_summary);
     if raws.is_empty() {
-        return Ok(format!("{id} には提案 (`file:` / `cmd`) がありません。"));
+        return Ok(format!(
+            "{id} には提案 (`file:` / `cmd` / `calc`) がありません。"
+        ));
     }
 
     let mut out = String::new();
@@ -52,6 +56,12 @@ pub fn render_legacy_diffs(
                     raw.target
                 ));
             }
+            ProposalKind::PureCalc => {
+                out.push_str(&format!(
+                    "## #{idx} [pure_calc]\n  expr: `{}`\n\n",
+                    raw.target
+                ));
+            }
         }
     }
 
@@ -79,7 +89,7 @@ pub async fn apply_legacy_meeting(
         return Ok(ApplyOutcome {
             saved_dir: PathBuf::from(format!("./data/meetings/{id}")),
             lines: vec![format!(
-                "{} には適用可能な `file:` / `cmd` ブロックがありません。",
+                "{} には適用可能な `file:` / `cmd` / `calc` ブロックがありません。",
                 log.id
             )],
         });
@@ -90,11 +100,11 @@ pub async fn apply_legacy_meeting(
 
     for (i, raw) in raws.into_iter().enumerate() {
         let step = i + 1;
+        let site = CallSiteContext::new(format!("legacy::slot_{step}"));
         let kind_str = raw.kind.as_str().to_string();
 
         if !raw.closed {
-            let msg =
-                "ERROR: 提案コードブロックが閉じられていないためスキップしました".to_string();
+            let msg = "ERROR: 提案コードブロックが閉じられていないためスキップしました".to_string();
             lines.push(format!(
                 "[{kind_str}] {} (applied=false) -> {msg}",
                 raw.target
@@ -113,7 +123,8 @@ pub async fn apply_legacy_meeting(
             ProposalKind::WriteFile => {
                 let payload_label = format!("{} bytes", raw.content.len());
                 let res = registry
-                    .dispatch(
+                    .dispatch_at_site(
+                        &site,
                         "write_file",
                         serde_json::json!({ "path": raw.target, "content": raw.content }),
                     )
@@ -139,7 +150,11 @@ pub async fn apply_legacy_meeting(
             }
             ProposalKind::RunShell => {
                 let res = registry
-                    .dispatch("run_shell", serde_json::json!({ "command": raw.target }))
+                    .dispatch_at_site(
+                        &site,
+                        "run_shell",
+                        serde_json::json!({ "command": raw.target }),
+                    )
                     .await;
                 let (applied, payload_label, msg) = match res {
                     Ok(out) => {
@@ -159,6 +174,26 @@ pub async fn apply_legacy_meeting(
                     kind: kind_str,
                     target: raw.target,
                     payload: payload_label,
+                    applied,
+                    result: msg,
+                });
+            }
+            ProposalKind::PureCalc => {
+                let (applied, msg) = match calc_tool::exec_eval_pure_raw(&raw.target) {
+                    Ok(out) => (true, out),
+                    Err(e) => (false, format!("ERROR: {e}")),
+                };
+                if let Some(logger) = audit {
+                    let _ = logger.record(step, "eval_pure", applied, &msg);
+                }
+                lines.push(format!(
+                    "[pure_calc] {} (applied={applied}) -> {msg}",
+                    raw.target
+                ));
+                legacy_proposals.push(ActionProposal {
+                    kind: kind_str,
+                    target: raw.target,
+                    payload: msg.clone(),
                     applied,
                     result: msg,
                 });
