@@ -10,6 +10,7 @@
 毎回のコンパイル確認待ち（約10〜15秒）を省きたい場合は、先に `cargo build --release` を1回実行しておくと `.\target\release\ollama-agent-rs.exe` から即座に起動できます。
 
 ### 0. 起動前の疎通・セキュリティポリシー確認
+
 ```powershell
 cargo run -- models
 cargo run -- policy
@@ -20,6 +21,7 @@ cargo run -- policy --check-write "config.toml"
 ```
 
 ### 1. 自動実行フロー（既定: 案の作成 → ホワイトリスト判定 → 自動適用＆実行 → 自動自己修復）
+
 ```powershell
 # 計画 → レビュー → ファイル生成 → cargo run 実行（失敗時は最大2回の自動修正）まで自動で進みます
 cargo run -- run 'examples/stats_demo に平均・分散・標準偏差を計算する独立した Rust プロジェクト（Cargo.toml と src/main.rs）を標準ライブラリのみで作成し、cargo run --manifest-path examples/stats_demo/Cargo.toml で実行してください'
@@ -29,6 +31,7 @@ cargo run -- logs rollback
 ```
 
 ### 2. 差分を確認してから手動で適用する（Dry-Run モード）
+
 ```powershell
 cargo run -- run --dry-run 'examples/demo に挨拶プログラムを作成して'
 cargo run -- logs diff
@@ -36,6 +39,7 @@ cargo run -- logs apply
 ```
 
 ### 3. 途中再開・SQLite 履歴検索・古いログの整理
+
 ```powershell
 cargo run -- resume
 cargo run -- logs list
@@ -50,6 +54,7 @@ cargo run -- logs prune --keep-backups 3 --execute
 ## 実践的な使用例（4パターン）
 
 ### 実用例①：数値検証・シミュレータの段階的構築（`run` → `--resume`）
+
 最初に基本ロジックを自動ビルドまで通し、完了した Run ID を引き継いで後から指標計算や単体テスト（`cargo test`）を追加する進め方です。
 
 ```powershell
@@ -62,6 +67,7 @@ cargo run -- run --resume <直前のRUN_ID> 'examples/rebalance_sim/src/main.rs 
 ```
 
 ### 実用例②：技術計算ロジックのプロトタイピングと境界値テスト自動生成
+
 数式や条件分岐を含む計算ツールと `#[cfg(test)]` をまとめて生成させ、`cargo test` のエラーがあれば自動自己修復ループで修正させるパターンです。
 
 ```powershell
@@ -69,6 +75,7 @@ cargo run -- run 'examples/power_calc に独立した Rust プロジェクト（
 ```
 
 ### 実用例③：別フォルダにある既存プロジェクトの調査と安全なリファクタリング提案
+
 `config.toml` を `my_app.local.toml`（`*.local.toml` は Git 除外済み）としてコピーし、`workspace_dir = "D:/my_rust_app"` のように書き換えることで、別リポジトリを安全に調査・差分提案できます。
 
 ```powershell
@@ -81,6 +88,7 @@ cargo run -- -c my_app.local.toml logs diff
 ```
 
 ### 実用例④：離席時の完全無人テスト・静的解析追加（`--non-interactive`）
+
 第1段階（領域内の通常ファイル編集と `cargo test` / `cargo clippy` 等）だけを自動で進め、`[y/N]` 確認が必要な第2段階の操作は入力待ちせず自動スキップします。
 
 ```powershell
