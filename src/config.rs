@@ -83,6 +83,15 @@ impl OllamaConfig {
 pub struct AgentConfig {
     pub max_steps: usize,
     pub workspace_dir: PathBuf,
+    /// 再利用する知見・規約・レシピを保管する長期メモリ領域（省略時は自動導出）
+    #[serde(default)]
+    pub memory_dir: Option<PathBuf>,
+    /// 最終成果物を出力する専用領域（省略時は自動導出）
+    #[serde(default)]
+    pub output_dir: Option<PathBuf>,
+    /// 実行開始時に `memory_dir` からプロンプトへ自動注入する最大文字数
+    #[serde(default = "default_memory_max_inject_chars")]
+    pub memory_max_inject_chars: usize,
     #[serde(default = "default_max_context_messages")]
     pub max_context_messages: usize,
     #[serde(default = "default_true")]
@@ -93,6 +102,50 @@ pub struct AgentConfig {
     pub shell_timeout_secs: u64,
     #[serde(default = "default_auto_fix_retries")]
     pub auto_fix_retries: usize,
+}
+
+impl AgentConfig {
+    pub fn resolved_memory_dir(&self) -> PathBuf {
+        self.memory_dir
+            .clone()
+            .unwrap_or_else(|| derive_default_memory_dir(&self.workspace_dir))
+    }
+
+    pub fn resolved_output_dir(&self) -> PathBuf {
+        self.output_dir
+            .clone()
+            .unwrap_or_else(|| derive_default_output_dir(&self.workspace_dir))
+    }
+}
+
+/// `memory_dir` 未指定時の既定パス導出（`./agent-workspace` なら同階層の `./agent-memory`）
+pub fn derive_default_memory_dir(workspace_dir: &Path) -> PathBuf {
+    if workspace_dir.as_os_str().is_empty() || workspace_dir == Path::new(".") {
+        return PathBuf::from("./agent-memory");
+    }
+    if workspace_dir.file_name().and_then(|n| n.to_str()) == Some("agent-workspace") {
+        let parent = workspace_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        return parent.join("agent-memory");
+    }
+    workspace_dir.join("memory")
+}
+
+/// `output_dir` 未指定時の既定パス導出（`./agent-workspace` なら同階層の `./output`）
+pub fn derive_default_output_dir(workspace_dir: &Path) -> PathBuf {
+    if workspace_dir.as_os_str().is_empty() || workspace_dir == Path::new(".") {
+        return PathBuf::from("./output");
+    }
+    if workspace_dir.file_name().and_then(|n| n.to_str()) == Some("agent-workspace") {
+        let parent = workspace_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        return parent.join("output");
+    }
+    workspace_dir.join("output")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -203,6 +256,9 @@ impl Default for SwarmConfig {
 
 fn default_true() -> bool {
     true
+}
+fn default_memory_max_inject_chars() -> usize {
+    6000
 }
 fn default_shell_timeout_secs() -> u64 {
     300
@@ -364,6 +420,10 @@ impl AppConfig {
             "ollama.repeat_penalty must be >= 1.0"
         );
         ensure!(self.agent.max_steps > 0, "agent.max_steps must be > 0");
+        ensure!(
+            self.agent.memory_max_inject_chars >= 256,
+            "agent.memory_max_inject_chars must be >= 256"
+        );
         ensure!(
             self.agent.shell_timeout_secs > 0,
             "agent.shell_timeout_secs must be > 0"

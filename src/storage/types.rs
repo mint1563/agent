@@ -59,10 +59,11 @@ macro_rules! define_str_enum {
 }
 
 define_str_enum! {
-    /// 実行モード（3役合議モード / 単体ツール呼び出しループモード）
+    /// 実行モード（3役合議モード / 単体ツール呼び出しループモード / メモリ整理モード）
     pub enum RunMode {
         Council => "council",
         AgentLoop => "agent_loop",
+        MemoryOrganize => "memory_organize",
     }
     fallback => Council
 }
@@ -85,13 +86,25 @@ define_str_enum! {
 }
 
 define_str_enum! {
-    /// 提案アクションの種別
+    /// 提案アクションの種別（workspace / memory / output / shell / pure_calc）
     pub enum ProposalKind {
         WriteFile => "write_file",
+        WriteMemory => "write_memory",
+        DeleteMemory => "delete_memory",
+        WriteOutput => "write_output",
         RunShell => "run_shell",
         PureCalc => "pure_calc",
     }
     fallback => WriteFile
+}
+
+impl ProposalKind {
+    pub fn is_file_mutation(self) -> bool {
+        matches!(
+            self,
+            Self::WriteFile | Self::WriteMemory | Self::DeleteMemory | Self::WriteOutput
+        )
+    }
 }
 
 define_str_enum! {

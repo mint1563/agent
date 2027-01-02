@@ -6,12 +6,33 @@ use super::shell_lexer::{
     matches_deny_pattern, normalize_prog_name, split_safe_and_chain, split_shell_tokens,
     tokens_eq_ci,
 };
-use crate::config::GuardrailsConfig;
+use crate::config::{derive_default_memory_dir, derive_default_output_dir, GuardrailsConfig};
 use crate::storage::hash::{sha256_hex, short_hash};
 use anyhow::{bail, ensure, Context, Result};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use tracing::{debug, warn};
+
+/// エージェントが扱う 3 つの分離ストレージゾーン
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZoneKind {
+    /// 今後の実行でも再利用する知識・設計規約・レシピの保管領域
+    Memory,
+    /// コードの受け渡し・ビルド・テスト検証を行う作業領域
+    Workspace,
+    /// 検証済みの最終成果物を出力する専用領域
+    Output,
+}
+
+impl ZoneKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::Workspace => "workspace",
+            Self::Output => "output",
+        }
+    }
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +57,8 @@ pub enum CommandDecision {
 #[derive(Debug, Clone)]
 pub struct PolicySummary {
     pub workspace_root: String,
+    pub memory_root: String,
+    pub output_root: String,
     pub sealed_config_path: Option<String>,
     pub sealed_config_sha256: Option<String>,
     pub tier1_auto_commands: Vec<String>,
@@ -47,6 +70,8 @@ pub struct PolicySummary {
 #[derive(Debug, Clone)]
 pub struct PolicyEngine {
     workspace_root: PathBuf,
+    memory_root: PathBuf,
+    output_root: PathBuf,
     config_seal: Option<(PathBuf, String)>,
     denied_commands: Vec<String>,
     effective_auto_whitelist: Vec<(String, Vec<String>)>,
@@ -59,23 +84,31 @@ pub struct PolicyEngine {
 }
 
 impl PolicyEngine {
+    /// 互換 API：`workspace_dir` から既定の `memory_dir` / `output_dir` を導出して初期化する
     pub fn with_agent_home(
         workspace_dir: impl AsRef<Path>,
         agent_home_dir: Option<&Path>,
         config_file_path: Option<&Path>,
         cfg: &GuardrailsConfig,
     ) -> Result<Self> {
-        let root = std::fs::canonicalize(workspace_dir.as_ref()).with_context(|| {
-            format!(
-                "failed to canonicalize workspace_dir: {}",
-                workspace_dir.as_ref().display()
-            )
-        })?;
-        ensure!(
-            root.parent().is_some(),
-            "workspace_dir must not be a filesystem root directory: {}",
-            strip_win_verbatim(&root)
-        );
+        let ws = workspace_dir.as_ref();
+        let mem = derive_default_memory_dir(ws);
+        let out = derive_default_output_dir(ws);
+        Self::with_zones(ws, &mem, &out, agent_home_dir, config_file_path, cfg)
+    }
+
+    /// `workspace` / `memory` / `output` の 3 ゾーンを明示指定して初期化する
+    pub fn with_zones(
+        workspace_dir: impl AsRef<Path>,
+        memory_dir: impl AsRef<Path>,
+        output_dir: impl AsRef<Path>,
+        agent_home_dir: Option<&Path>,
+        config_file_path: Option<&Path>,
+        cfg: &GuardrailsConfig,
+    ) -> Result<Self> {
+        let root = ensure_and_canonicalize_zone_dir(workspace_dir.as_ref(), "workspace_dir")?;
+        let memory_root = ensure_and_canonicalize_zone_dir(memory_dir.as_ref(), "memory_dir")?;
+        let output_root = ensure_and_canonicalize_zone_dir(output_dir.as_ref(), "output_dir")?;
 
         let config_seal = if let Some(cfg_path) = config_file_path {
             let canon_cfg = std::fs::canonicalize(cfg_path).with_context(|| {
@@ -180,6 +213,8 @@ impl PolicyEngine {
 
         Ok(Self {
             workspace_root: root,
+            memory_root,
+            output_root,
             config_seal,
             denied_commands: cfg.denied_commands.clone(),
             effective_auto_whitelist,
@@ -230,7 +265,6 @@ impl PolicyEngine {
             }
         }
 
-        // 実行バイナリ（`ollama-agent-rs` またはホスト `agent-gui`）のクレートルートを検出して保護
         let mut exe_crate_root: Option<PathBuf> = None;
         if let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
             for anc in exe.ancestors().skip(1).take(4) {
@@ -245,7 +279,6 @@ impl PolicyEngine {
             }
         }
 
-        // Submodule としてビルドされた場合の `agent` クレートルート自身も保護対象に含める
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         if let Ok(manifest_canon) = std::fs::canonicalize(manifest_dir) {
             if let Some(ref host_root) = exe_crate_root {
@@ -305,6 +338,8 @@ impl PolicyEngine {
         };
         PolicySummary {
             workspace_root: self.workspace_root_display(),
+            memory_root: self.memory_root_display(),
+            output_root: self.output_root_display(),
             sealed_config_path: sealed_path,
             sealed_config_sha256: sealed_sha,
             tier1_auto_commands: self
@@ -326,22 +361,57 @@ impl PolicyEngine {
         }
     }
 
+    pub fn zone_root(&self, zone: ZoneKind) -> &Path {
+        match zone {
+            ZoneKind::Memory => &self.memory_root,
+            ZoneKind::Workspace => &self.workspace_root,
+            ZoneKind::Output => &self.output_root,
+        }
+    }
+
+    pub fn zone_root_display(&self, zone: ZoneKind) -> String {
+        strip_win_verbatim(self.zone_root(zone))
+    }
+
     pub fn resolve_existing_path(&self, rel_or_abs: &str) -> Result<PathBuf> {
-        self.resolve_existing_path_from(&self.workspace_root, rel_or_abs)
+        self.resolve_existing_in_zone(ZoneKind::Workspace, rel_or_abs)
     }
 
     pub fn resolve_existing_path_from(&self, base: &Path, rel_or_abs: &str) -> Result<PathBuf> {
         self.verify_config_seal()?;
-        let candidate = base.join(rel_or_abs);
+        let cleaned = strip_zone_scheme(ZoneKind::Workspace, rel_or_abs);
+        let candidate = base.join(cleaned);
         let canonical = std::fs::canonicalize(&candidate)
             .with_context(|| format!("path not found or inaccessible: {rel_or_abs}"))?;
-        self.ensure_inside_workspace(&canonical)?;
-        self.ensure_not_secret_or_denied_read(&canonical, rel_or_abs)?;
+        self.ensure_inside_zone(ZoneKind::Workspace, &canonical)?;
+        self.ensure_not_secret_or_denied_read(ZoneKind::Workspace, &canonical, rel_or_abs)?;
         Ok(canonical)
     }
 
-    fn ensure_not_secret_or_denied_read(&self, canonical: &Path, raw_label: &str) -> Result<()> {
-        if let Ok(rel_inside) = canonical.strip_prefix(&self.workspace_root) {
+    pub fn resolve_existing_in_zone(&self, zone: ZoneKind, rel_or_abs: &str) -> Result<PathBuf> {
+        self.verify_config_seal()?;
+        let zroot = self.zone_root(zone);
+        let cleaned = strip_zone_scheme(zone, rel_or_abs);
+        let candidate = zroot.join(cleaned);
+        let canonical = std::fs::canonicalize(&candidate).with_context(|| {
+            format!(
+                "{} path not found or inaccessible: {rel_or_abs}",
+                zone.as_str()
+            )
+        })?;
+        self.ensure_inside_zone(zone, &canonical)?;
+        self.ensure_not_secret_or_denied_read(zone, &canonical, rel_or_abs)?;
+        Ok(canonical)
+    }
+
+    fn ensure_not_secret_or_denied_read(
+        &self,
+        zone: ZoneKind,
+        canonical: &Path,
+        raw_label: &str,
+    ) -> Result<()> {
+        let zroot = self.zone_root(zone);
+        if let Ok(rel_inside) = canonical.strip_prefix(zroot) {
             for comp in rel_inside.components() {
                 if let Component::Normal(os) = comp {
                     let low = os.to_string_lossy().to_ascii_lowercase();
@@ -357,6 +427,16 @@ impl PolicyEngine {
                 }
             }
         }
+        for (locked_root, label) in &self.immutable_denied_roots {
+            let low_label = label.to_ascii_lowercase();
+            if (low_label.contains("`.git`")
+                || low_label.contains("`.cargo`")
+                || low_label.contains("`data`"))
+                && (canonical == locked_root || path_starts_with_ci(canonical, locked_root))
+            {
+                bail!("[TIER-3 BLOCKED] reading {label} is prohibited: {raw_label}");
+            }
+        }
         for denied in &self.denied_write_roots {
             if canonical == denied || path_starts_with_ci(canonical, denied) {
                 bail!(
@@ -369,13 +449,22 @@ impl PolicyEngine {
     }
 
     pub fn resolve_writable_path(&self, rel_or_abs: &str) -> Result<PathBuf> {
+        self.resolve_writable_in_zone(ZoneKind::Workspace, rel_or_abs)
+    }
+
+    pub fn resolve_writable_in_zone(&self, zone: ZoneKind, rel_or_abs: &str) -> Result<PathBuf> {
         self.verify_config_seal()?;
-        let resolved = self.resolve_candidate_inside_workspace(&self.workspace_root, rel_or_abs)?;
-        if resolved == self.workspace_root {
-            bail!("[TIER-3 BLOCKED] target path must include a file name: {rel_or_abs}");
+        let zroot = self.zone_root(zone);
+        let cleaned = strip_zone_scheme(zone, rel_or_abs);
+        let resolved = self.resolve_candidate_inside_zone(zone, zroot, cleaned)?;
+        if resolved == zroot {
+            bail!(
+                "[TIER-3 BLOCKED] {} target path must include a file name: {rel_or_abs}",
+                zone.as_str()
+            );
         }
 
-        if let Ok(rel_inside) = resolved.strip_prefix(&self.workspace_root) {
+        if let Ok(rel_inside) = resolved.strip_prefix(zroot) {
             for comp in rel_inside.components() {
                 if let Component::Normal(os) = comp {
                     let part_low = os.to_string_lossy().to_ascii_lowercase();
@@ -436,17 +525,34 @@ impl PolicyEngine {
         rel_or_abs: &str,
         content: &str,
     ) -> Result<(PathBuf, WriteDecision)> {
-        let resolved = self.resolve_writable_path(rel_or_abs)?;
+        self.evaluate_write_in_zone(ZoneKind::Workspace, rel_or_abs, content)
+    }
+
+    pub fn evaluate_write_in_zone(
+        &self,
+        zone: ZoneKind,
+        rel_or_abs: &str,
+        content: &str,
+    ) -> Result<(PathBuf, WriteDecision)> {
+        let resolved = self.resolve_writable_in_zone(zone, rel_or_abs)?;
         let fname_low = resolved
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        let mut notes = vec![
-            "initial Tier-2 human review required (demotes to Tier-1 at this site while code/input unchanged)"
-                .to_string(),
-        ];
+        let zone_note = match zone {
+            ZoneKind::Memory => {
+                "memory store write: initial Tier-2 human review required (demotes to Tier-1 while unchanged)"
+            }
+            ZoneKind::Workspace => {
+                "initial Tier-2 human review required (demotes to Tier-1 at this site while code/input unchanged)"
+            }
+            ZoneKind::Output => {
+                "output deliverable write: initial Tier-2 human review required (demotes to Tier-1 while unchanged)"
+            }
+        };
+        let mut notes = vec![zone_note.to_string()];
 
         for (prot_root, label) in &self.protected_write_roots {
             if resolved == *prot_root || path_starts_with_ci(&resolved, prot_root) {
@@ -487,7 +593,32 @@ impl PolicyEngine {
         Ok((resolved, WriteDecision::NeedsApproval(notes.join("; "))))
     }
 
-    fn resolve_candidate_inside_workspace(&self, base: &Path, rel_or_abs: &str) -> Result<PathBuf> {
+    /// `memory` 整理モード用：統合・不要化された既存メモリファイルの削除可否を判定する
+    pub fn evaluate_memory_delete(&self, rel_or_abs: &str) -> Result<(PathBuf, WriteDecision)> {
+        let resolved = self.resolve_writable_in_zone(ZoneKind::Memory, rel_or_abs)?;
+        if !resolved.exists() {
+            bail!("memory file to delete does not exist: {rel_or_abs}");
+        }
+        if !resolved.is_file() {
+            bail!(
+                "[TIER-3 BLOCKED] memory_delete only permits deleting individual files, not directories: {rel_or_abs}"
+            );
+        }
+        Ok((
+            resolved,
+            WriteDecision::NeedsApproval(
+                "memory organization: deleting obsolete/merged memory note (Tier-2 review required)"
+                    .to_string(),
+            ),
+        ))
+    }
+
+    fn resolve_candidate_inside_zone(
+        &self,
+        zone: ZoneKind,
+        base: &Path,
+        rel_or_abs: &str,
+    ) -> Result<PathBuf> {
         let trimmed = rel_or_abs.trim();
         if trimmed.is_empty() {
             bail!("target path must not be empty");
@@ -512,21 +643,23 @@ impl PolicyEngine {
                 cursor.display()
             )
         })?;
-        self.ensure_inside_workspace(&canonical_base)?;
+        self.ensure_inside_zone(zone, &canonical_base)?;
 
         let mut resolved = canonical_base;
         for part in missing_tail.into_iter().rev() {
             resolved.push(part);
         }
-        self.ensure_inside_workspace(&resolved)?;
+        self.ensure_inside_zone(zone, &resolved)?;
         Ok(resolved)
     }
 
-    fn ensure_inside_workspace(&self, path: &Path) -> Result<()> {
-        if !path_starts_with_ci(path, &self.workspace_root) {
+    fn ensure_inside_zone(&self, zone: ZoneKind, path: &Path) -> Result<()> {
+        let zroot = self.zone_root(zone);
+        if !path_starts_with_ci(path, zroot) {
             bail!(
-                "[TIER-3 BLOCKED] access denied outside workspace ({}): {}",
-                self.workspace_root_display(),
+                "[TIER-3 BLOCKED] access denied outside {} ({}): {}",
+                zone.as_str(),
+                strip_win_verbatim(zroot),
                 strip_win_verbatim(path)
             );
         }
@@ -613,7 +746,8 @@ impl PolicyEngine {
                     ));
                 }
 
-                match self.resolve_candidate_inside_workspace(&virtual_cwd, dir_arg) {
+                match self.resolve_candidate_inside_zone(ZoneKind::Workspace, &virtual_cwd, dir_arg)
+                {
                     Ok(next_cwd) => {
                         virtual_cwd = next_cwd;
                         matched_rules.push("cd (inside workspace)".to_string());
@@ -764,7 +898,7 @@ impl PolicyEngine {
         }
         if v == "~" || v.starts_with("~/") || v.starts_with("~\\") {
             return Err(format!(
-                "home directory path `{v}` is outside workspace ({})",
+                "home directory path `{v}` is outside allowed zones ({})",
                 self.workspace_root_display()
             ));
         }
@@ -786,14 +920,12 @@ impl PolicyEngine {
                 && v.starts_with('/')
                 && v.len() == 2
                 && bytes[1].is_ascii_alphabetic();
-            if !is_win_short_switch
-                && self
-                    .resolve_candidate_inside_workspace(virtual_cwd, v)
-                    .is_err()
-            {
+            if !is_win_short_switch && !self.is_arg_inside_any_safe_zone(virtual_cwd, v) {
                 return Err(format!(
-                    "rooted path `{v}` resolves outside workspace ({})",
-                    self.workspace_root_display()
+                    "rooted path `{v}` resolves outside allowed zones (workspace={}, memory={}, output={})",
+                    self.workspace_root_display(),
+                    self.memory_root_display(),
+                    self.output_root_display()
                 ));
             }
             return Ok(());
@@ -801,18 +933,43 @@ impl PolicyEngine {
 
         let looks_like_path =
             has_win_drive || v.contains("..") || v.contains('/') || v.contains('\\');
-        if looks_like_path
-            && self
-                .resolve_candidate_inside_workspace(virtual_cwd, v)
-                .is_err()
-        {
+        if looks_like_path && !self.is_arg_inside_any_safe_zone(virtual_cwd, v) {
             return Err(format!(
-                "argument path `{v}` resolves outside workspace ({})",
-                self.workspace_root_display()
+                "argument path `{v}` resolves outside allowed zones or hits a protected core path",
             ));
         }
 
         Ok(())
+    }
+
+    /// コマンド引数パスが `workspace` / `memory` / `output` のいずれかに収まり、かつ第1層ロックや秘密パスに該当しないか検査
+    fn is_arg_inside_any_safe_zone(&self, virtual_cwd: &Path, raw_arg: &str) -> bool {
+        for zone in [ZoneKind::Workspace, ZoneKind::Output, ZoneKind::Memory] {
+            if let Ok(resolved) = self.resolve_candidate_inside_zone(zone, virtual_cwd, raw_arg) {
+                let hits_locked = self.immutable_denied_roots.iter().any(|(locked, _)| {
+                    resolved == *locked || path_starts_with_ci(&resolved, locked)
+                });
+                let hits_denied = self
+                    .denied_write_roots
+                    .iter()
+                    .any(|denied| resolved == *denied || path_starts_with_ci(&resolved, denied));
+                let hits_secret = resolved.components().any(|c| {
+                    if let Component::Normal(os) = c {
+                        let low = os.to_string_lossy().to_ascii_lowercase();
+                        matches!(low.as_str(), ".git" | ".cargo")
+                            || low == ".env"
+                            || low.starts_with(".env.")
+                            || low.ends_with(".local.toml")
+                    } else {
+                        false
+                    }
+                });
+                if !hits_locked && !hits_denied && !hits_secret {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn mask_secrets(&self, text: &str) -> String {
@@ -852,6 +1009,58 @@ impl PolicyEngine {
     pub fn workspace_root_display(&self) -> String {
         strip_win_verbatim(&self.workspace_root)
     }
+
+    pub fn memory_root(&self) -> &Path {
+        &self.memory_root
+    }
+
+    pub fn memory_root_display(&self) -> String {
+        strip_win_verbatim(&self.memory_root)
+    }
+
+    pub fn output_root(&self) -> &Path {
+        &self.output_root
+    }
+
+    pub fn output_root_display(&self) -> String {
+        strip_win_verbatim(&self.output_root)
+    }
+}
+
+fn ensure_and_canonicalize_zone_dir(dir: &Path, field_name: &str) -> Result<PathBuf> {
+    ensure!(
+        !dir.as_os_str().is_empty(),
+        "{field_name} must not be empty"
+    );
+    if !dir.exists() {
+        std::fs::create_dir_all(dir).with_context(|| {
+            format!("failed to create {field_name} directory: {}", dir.display())
+        })?;
+    }
+    let canon = std::fs::canonicalize(dir)
+        .with_context(|| format!("failed to canonicalize {field_name}: {}", dir.display()))?;
+    ensure!(
+        canon.parent().is_some(),
+        "{field_name} must not be a filesystem root directory: {}",
+        strip_win_verbatim(&canon)
+    );
+    Ok(canon)
+}
+
+/// LLM が誤って `memory:foo.md` や `output:bar.md` のスキーム付きでツールに渡した場合に安全に除去する（Windows ドライブ文字 `D:\...` は維持）
+fn strip_zone_scheme(zone: ZoneKind, raw: &str) -> &str {
+    let t = raw.trim();
+    let prefixes: &[&str] = match zone {
+        ZoneKind::Memory => &["memory:", "agent-memory:"],
+        ZoneKind::Workspace => &["workspace:", "agent-workspace:"],
+        ZoneKind::Output => &["output:", "outputs:"],
+    };
+    for &p in prefixes {
+        if t.len() > p.len() && t[..p.len()].eq_ignore_ascii_case(p) {
+            return t[p.len()..].trim_start_matches(['/', '\\']);
+        }
+    }
+    t
 }
 
 fn redact_url_credentials(line: &str) -> String {

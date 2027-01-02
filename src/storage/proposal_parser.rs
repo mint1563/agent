@@ -23,6 +23,12 @@ const KNOWN_CODE_LANGS: &[&str] = &[
     "ts",
     "html",
     "css",
+    "svg",
+    "xml",
+    "csv",
+    "mermaid",
+    "mmd",
+    "dot",
     "sql",
     "c",
     "cpp",
@@ -54,6 +60,36 @@ fn is_known_code_lang(s: &str) -> bool {
     KNOWN_CODE_LANGS.contains(&low.as_str())
 }
 
+fn clean_target_path(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_string()
+}
+
+fn parse_zone_prefixed_target(s: &str) -> Option<(ProposalKind, String)> {
+    for (prefix, kind) in [
+        ("memory_delete:", ProposalKind::DeleteMemory),
+        ("delete_memory:", ProposalKind::DeleteMemory),
+        ("memory:", ProposalKind::WriteMemory),
+        ("agent-memory:", ProposalKind::WriteMemory),
+        ("output:", ProposalKind::WriteOutput),
+        ("outputs:", ProposalKind::WriteOutput),
+        ("file:", ProposalKind::WriteFile),
+        ("workspace:", ProposalKind::WriteFile),
+        ("agent-workspace:", ProposalKind::WriteFile),
+    ] {
+        if s.len() > prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            let path = clean_target_path(&s[prefix.len()..]);
+            if !path.is_empty() {
+                return Some((kind, path));
+            }
+        }
+    }
+    None
+}
+
 fn parse_proposal_open(trimmed: &str) -> Option<(usize, ProposalKind, String)> {
     let ticks = count_leading_backticks(trimmed);
     if ticks < 3 {
@@ -68,26 +104,22 @@ fn parse_proposal_open(trimmed: &str) -> Option<(usize, ProposalKind, String)> {
         return None;
     }
 
-    if let Some(after_file) = rest_clean.strip_prefix("file:") {
-        let path = after_file.trim().trim_matches('"').trim_matches('\'');
-        return (!path.is_empty()).then(|| (ticks, ProposalKind::WriteFile, path.to_string()));
+    if let Some((kind, path)) = parse_zone_prefixed_target(rest_clean) {
+        return Some((ticks, kind, path));
     }
 
-    if rest_clean == "cmd" {
+    if rest_clean.eq_ignore_ascii_case("cmd") {
         return Some((ticks, ProposalKind::RunShell, String::new()));
     }
 
-    if matches!(rest_clean, "calc" | "pure_calc") {
+    if rest_clean.eq_ignore_ascii_case("calc") || rest_clean.eq_ignore_ascii_case("pure_calc") {
         return Some((ticks, ProposalKind::PureCalc, String::new()));
     }
 
     if let Some((lang, after)) = rest_clean.split_once(':') {
-        let after_clean = after.trim().trim_matches('"').trim_matches('\'');
-        if let Some(after_file) = after_clean.strip_prefix("file:") {
-            let p = after_file.trim().trim_matches('"').trim_matches('\'');
-            if !p.is_empty() {
-                return Some((ticks, ProposalKind::WriteFile, p.to_string()));
-            }
+        let after_clean = clean_target_path(after);
+        if let Some((kind, path)) = parse_zone_prefixed_target(&after_clean) {
+            return Some((ticks, kind, path));
         } else if is_known_code_lang(lang)
             && !after_clean.is_empty()
             && !after_clean.contains(' ')
@@ -95,14 +127,14 @@ fn parse_proposal_open(trimmed: &str) -> Option<(usize, ProposalKind, String)> {
                 || after_clean.contains('\\')
                 || after_clean.contains('.'))
         {
-            return Some((ticks, ProposalKind::WriteFile, after_clean.to_string()));
+            return Some((ticks, ProposalKind::WriteFile, after_clean));
         }
     }
 
     None
 }
 
-/// LLM 出力テキストから `file:` / `cmd` / `calc` の提案コードブロックを抽出する（未閉じブロックの自動補完は行わない）
+/// LLM 出力テキストから `file:` / `memory:` / `memory_delete:` / `output:` / `cmd` / `calc` の提案ブロックを抽出する
 pub fn extract_raw_proposals(text: &str) -> Vec<RawProposal> {
     let lines: Vec<&str> = text.lines().collect();
     let n = lines.len();
@@ -116,8 +148,10 @@ pub fn extract_raw_proposals(text: &str) -> Vec<RawProposal> {
             continue;
         };
 
-        let allow_nested_md =
-            kind == ProposalKind::WriteFile && is_markdown_or_text_target(&header_target);
+        let allow_nested_md = matches!(
+            kind,
+            ProposalKind::WriteFile | ProposalKind::WriteMemory | ProposalKind::WriteOutput
+        ) && is_markdown_or_text_target(&header_target);
 
         let mut seg_end = n;
         let mut inner_ticks: Option<usize> = None;
@@ -226,11 +260,19 @@ pub fn extract_raw_proposals(text: &str) -> Vec<RawProposal> {
         }
 
         match kind {
-            ProposalKind::WriteFile => {
+            ProposalKind::WriteFile | ProposalKind::WriteMemory | ProposalKind::WriteOutput => {
                 out.push(RawProposal {
-                    kind: ProposalKind::WriteFile,
+                    kind,
                     target: header_target,
                     content: body,
+                    closed,
+                });
+            }
+            ProposalKind::DeleteMemory => {
+                out.push(RawProposal {
+                    kind: ProposalKind::DeleteMemory,
+                    target: header_target,
+                    content: body.trim().to_string(),
                     closed,
                 });
             }
